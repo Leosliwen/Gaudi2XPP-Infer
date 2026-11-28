@@ -263,6 +263,18 @@ void P2PChannel::rank0_restore_cp(uint32_t slot) {
     rank0_collect();
 }
 
+void P2PChannel::rank0_control(const P2PRequest& request, const std::function<void()>& local) {
+    if (pending_seq_) rank0_collect();
+    post(request);
+    try {
+        if (local) local();
+    } catch (...) {
+        rank0_collect();
+        throw;
+    }
+    rank0_collect();
+}
+
 void P2PChannel::rank0_shutdown() noexcept {
     if (!remote_rx_va_) {
         unmap_peer();

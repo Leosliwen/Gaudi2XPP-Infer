@@ -70,3 +70,33 @@ cmake --build build --target g2fn_cli g2fn_server g2fn_mtp_probe -j 8
 ```
 
 HTTP 服务启动时指定 `--mtp` 后，省略 `temperature` 的请求默认采用 `0`，因此客户端可直接使用贪心候选验证。显式传入非零温度则沿用普通采样。未配置 MTP 的服务默认仍为 `0.6`。验收脚本用显式贪心基线对照开启 MTP 后省略温度的请求，保持目标权重、上下文上限及提示一致。如需回退，使用 `main` 的 v8s 原服务或按已保存的参数启动原可执行文件。
+
+## NUMA、并发与主机前缀缓存
+
+- 两张 Gaudi2 都挂在 NUMA 0。部署通过 `numactl --cpunodebind=0 --membind=0` 绑定两个 PP 进程及其线程。
+- `--ple-local-copy` 启动时把 128 个 PLE FP8 分片复制到按进程内存策略分配的匿名内存，随后释放文件映射。实机核对 47.684 GiB PLE 页全部位于 NUMA 0。CPU 查表后继续向卡 0 上传 BF16 向量。
+- `--slots 8 --kv-pool-tokens 1310720` 为两张卡统一做容量准入。每个槽位按输入和最大生成量预留 KV 容量，容量向上取到 QSA 所用的 4K 至 256K 桶。权重、工作区和检查点缓冲区由槽位共用。每个会话独立保存 QSA、GDN、PLE 和 MTP 状态。预填充仍使用原来的双卡流水线，解码按请求轮换。
+- `--kv-offload-gib 32 --kv-offload-min-tokens 1024` 在空闲槽位被覆盖或驱逐时把可复用的提示前缀移入主机缓存。缓存同时保存两段的 BF16 KV、QSA 索引、GDN/PLE 状态和 MTP 草稿 KV、末行残差。按 token 精确匹配，回载前缀后继续预填充。主机缓存按最近使用时间驱逐。
+- `GET /stats` 返回槽位、峰值并发、已预留 KV 容量、主机缓存字节数和回载命中数。服务日志的 `[REQ]`、`[MTP]` 和 `[KV]` 分别记录生成、草稿接受和前缀缓存活动。
+
+在 `/nvme/GaudiInfer-FlashNext` 下可用以下命令启动当前部署。
+
+```bash
+run=/nvme/GaudiInfer-FlashNext/runs/codex-mtp-git
+p=packs/flashnext-fp8-pp24-v8s
+OMP_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE G2E_MEMSTAT=1 \
+G2E_RECIPE_CACHE="$run/recipe_cache" \
+G2E_TPC_LIB=/nvme/GaudiInfer-FlashNext/build/tpc/flashinfer_gaudi/libflashinfer_gaudi_kernels.so \
+numactl --cpunodebind=0 --membind=0 "$run/build-slots/g2fn_server" \
+  --model-dir /nvme/models/Qwen3.8-Flash-Next-FP8 \
+  --stage0 "$p/stage0.g2w" --stage1 "$p/stage1.g2w" --ple-meta "$p/ple_meta.json" \
+  --host 0.0.0.0 --port 18128 --max-ctx 262144 --ple-local-copy --verify-p2p \
+  --mtp "$run/packs/native-mtp/mtp.g2w" --slots 8 --kv-pool-tokens 1310720 \
+  --kv-offload-gib 32 --kv-offload-min-tokens 1024
+```
+
+`/nvme/GaudiInfer-FlashNext/runs/codex-mtp-git/packs/native-mtp/live-current.log` 指向当前服务日志。原单槽版本的可执行文件仍在同一工作树的 `build/g2fn_server`，原日志是 `live-default-verified-1.log`。
+
+实机验收混合了 4 条普通 HTTP 请求和 4 条 SSE 请求，峰值活动槽位为 8，8 条输出、停止原因和生成 token 数都与原单槽 MTP 服务一致。用不同请求驱逐显存槽位后，6,487 token 的 SSE 重放从主机回载了 6,144 个前缀 token，输出仍与原服务一致。另验收了非零温度和 41,627 token 稀疏预填充。验证日志保存在 `packs/native-mtp/slots-fifo-validation.log` 和 `packs/native-mtp/slots-long-validation.log`。
+
+单路 262,107 token 请求完成生成，命中 2,048 个主机前缀 token，新预填充 260,059 个 token。两卡均分配了 5.00 GiB 的 256K QSA 预填充工作区，MTP 接受 1 个候选，结果为 `Paris`。该请求总耗时 99.59 秒，记录在 `packs/native-mtp/slots-256k-validation.log`。总容量可以预留五个 256K 槽位，验收覆盖一路接近满长和八路短请求。

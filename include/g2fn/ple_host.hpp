@@ -13,7 +13,8 @@ namespace g2e {
 // and computes exact bigram+trigram splitmix64/XOR hashed lookups into a BF16 [S, 2560] buffer.
 class HostPleTable {
 public:
-    explicit HostPleTable(const std::string& meta_json_path, bool populate_ram = false, int threads = 16);
+    explicit HostPleTable(const std::string& meta_json_path, bool populate_ram = false, int threads = 16,
+                          bool local_copy = false);
     ~HostPleTable();
     HostPleTable(const HostPleTable&) = delete;
     HostPleTable& operator=(const HostPleTable&) = delete;

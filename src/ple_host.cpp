@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -45,7 +46,7 @@ HostPleTable::MappedShard::~MappedShard() {
     if (map_base) ::munmap(map_base, map_len);
 }
 
-HostPleTable::HostPleTable(const std::string& meta_json_path, bool populate_ram, int threads) {
+HostPleTable::HostPleTable(const std::string& meta_json_path, bool populate_ram, int threads, bool local_copy) {
     std::ifstream in(meta_json_path);
     if (!in) throw std::runtime_error("HostPleTable: cannot open " + meta_json_path);
     const auto j = nlohmann::json::parse(in);
@@ -117,7 +118,7 @@ HostPleTable::HostPleTable(const std::string& meta_json_path, bool populate_ram,
         ::close(fd);
         if (base == MAP_FAILED)
             throw std::runtime_error("HostPleTable: mmap failed for " + path + ": " + std::strerror(map_error));
-        ::madvise(base, map_len, MADV_RANDOM);
+        ::madvise(base, map_len, local_copy ? MADV_SEQUENTIAL : MADV_RANDOM);
         shards_[part].map_base = base;
         shards_[part].map_len = map_len;
         shards_[part].data = static_cast<const uint8_t*>(base) + delta;
@@ -127,14 +128,38 @@ HostPleTable::HostPleTable(const std::string& meta_json_path, bool populate_ram,
         present_parts_++;
     }
 
-    if (populate_ram) {
+    if (populate_ram || local_copy) {
         const auto t0 = std::chrono::steady_clock::now();
         const int nthr = std::max(1, std::min(threads, int(present_parts_)));
+        std::atomic<bool> failed = false;
         std::vector<std::jthread> pool;
         for (int tid = 0; tid < nthr; ++tid) {
             pool.emplace_back([&, tid] {
                 volatile uint64_t sink = 0;
                 for (uint32_t p = uint32_t(tid); p < total_parts_; p += uint32_t(nthr)) {
+                    auto& shard = shards_[p];
+                    if (local_copy) {
+                        const size_t bytes = shard.rows * head_dim_;
+                        void* mem = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (mem == MAP_FAILED) {
+                            failed = true;
+                            continue;
+                        }
+                        ::madvise(mem, bytes, MADV_HUGEPAGE);
+                        ::madvise(mem, bytes, MADV_DONTDUMP);
+                        std::memcpy(mem, shard.data, bytes);
+                        if (::mprotect(mem, bytes, PROT_READ) != 0) {
+                            ::munmap(mem, bytes);
+                            failed = true;
+                            continue;
+                        }
+                        ::munmap(shard.map_base, shard.map_len);
+                        shard.map_base = mem;
+                        shard.map_len = bytes;
+                        shard.data = static_cast<const uint8_t*>(mem);
+                        continue;
+                    }
                     const uint8_t* ptr = static_cast<const uint8_t*>(shards_[p].map_base);
                     const size_t len = shards_[p].map_len;
                     for (size_t off = 0; off < len; off += size_t(page_sz)) sink += ptr[off];
@@ -143,8 +168,10 @@ HostPleTable::HostPleTable(const std::string& meta_json_path, bool populate_ram,
             });
         }
         for (auto& t : pool) t.join();
+        if (failed) throw std::runtime_error("PLE: could not create local resident copy");
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[PLE] Pre-faulted %u/%u shards (%.2f GiB) into Host RAM in %.2fs\n",
+        std::fprintf(stderr, "[PLE] %s %u/%u shards (%.2f GiB) in %.2fs\n",
+                     local_copy ? "Copied to NUMA-bound anonymous RAM" : "Pre-faulted into Host RAM",
                      present_parts_, total_parts_,
                      double(present_parts_) * double(rows_per_part_ * head_dim_) / double(1ull << 30), sec);
     } else {

@@ -725,10 +725,49 @@ int32_t MtpDraft::predict(const DeviceBuffer& residual, uint64_t offset, int32_t
 
 const DeviceBuffer& MtpDraft::output_residual() const { return impl_->output; }
 uint32_t MtpDraft::size() const { return impl_->rows; }
+uint32_t MtpDraft::capacity() const { return impl_->capacity; }
 
 void MtpDraft::rewind(uint32_t rows) {
     if (rows > size()) throw std::invalid_argument("MTP rewind cannot advance KV");
     impl_->rows = rows;
+}
+
+void MtpDraft::swap_session(Session& session) {
+    std::swap(impl_->k_cache, session.key);
+    std::swap(impl_->v_cache, session.value);
+    std::swap(impl_->rows, session.rows);
+    std::swap(impl_->capacity, session.capacity);
+}
+
+void MtpDraft::allocate_session(uint32_t capacity) {
+    auto& p = *impl_;
+    p.k_cache = DeviceBuffer(p.dev, capacity * p.kv_bytes);
+    p.v_cache = DeviceBuffer(p.dev, capacity * p.kv_bytes);
+    p.rows = 0;
+    p.capacity = capacity;
+    if (capacity) {
+        p.stream.zero(p.k_cache, 0, p.k_cache.size());
+        p.stream.zero(p.v_cache, 0, p.v_cache.size());
+        p.stream.synchronize();
+    }
+}
+
+uint64_t MtpDraft::prefix_bytes(uint32_t rows) const { return 2 * rows * impl_->kv_bytes; }
+
+void MtpDraft::transfer_prefix(HostBuffer& host, uint64_t offset, uint32_t rows, bool restore) {
+    auto& p = *impl_;
+    if (rows > p.capacity) throw std::out_of_range("MTP prefix exceeds session capacity");
+    const uint64_t bytes = rows * p.kv_bytes;
+    if (bytes) {
+        if (restore) {
+            p.stream.upload(host, offset, p.k_cache, 0, bytes);
+            p.stream.upload(host, offset + bytes, p.v_cache, 0, bytes);
+        } else {
+            p.stream.download(p.k_cache, 0, host, offset, bytes);
+            p.stream.download(p.v_cache, 0, host, offset + bytes, bytes);
+        }
+    }
+    if (restore) p.rows = rows;
 }
 
 int FlashNextStage::chunk_idx(uint32_t S) {
@@ -801,12 +840,13 @@ int FlashNextStage::qsa_blk_bucket_for(uint32_t total_len) {
 }
 
 FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const WeightPack& weights,
-                               HostPleTable* ple_host, uint32_t max_ctx)
+                               HostPleTable* ple_host, uint32_t max_ctx, bool dynamic)
     : dev_(dev), stream_(stream), w_(weights), ple_host_(ple_host),
       cfg_(FlashNextConfig::from_pack(weights)), max_ctx_(max_ctx),
       max_blk_rows_(qsa_blk_bucket_size(qsa_blk_bucket_for(max_ctx))),
       kv_rows_(max_blk_rows_ * 4u),
       rope_rows_(uint64_t(max_ctx_) + kPrefillChunk),
+      dynamic_(dynamic),
       host_ids_(dev, kPrefillChunk * sizeof(int32_t)),
       host_ple_emb_(dev, kPrefillChunk * cfg_.hidden * 2),
       host_logits_(dev, cfg_.vocab * sizeof(float)),
@@ -963,9 +1003,9 @@ FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const We
 
     const uint64_t conv_bytes = uint64_t(cfg_.conv_kernel - 1) * cfg_.conv_dim() * 2;
     const uint64_t ssm_bytes = uint64_t(cfg_.lin_v_heads) * cfg_.lin_k_dim * cfg_.lin_v_dim * sizeof(float);
-    const uint64_t kv_bytes = uint64_t(kv_rows_) * cfg_.kv_heads * cfg_.head_dim * 2;
-    const uint64_t ik_cache_bytes = uint64_t(kv_rows_) * cfg_.idx_head_dim * 2;
-    const uint64_t blk_k_bytes = uint64_t(max_blk_rows_) * cfg_.idx_head_dim * 2;
+    const uint64_t kv_bytes = dynamic_ ? 0 : uint64_t(kv_rows_) * cfg_.kv_heads * cfg_.head_dim * 2;
+    const uint64_t ik_cache_bytes = dynamic_ ? 0 : uint64_t(kv_rows_) * cfg_.idx_head_dim * 2;
+    const uint64_t blk_k_bytes = dynamic_ ? 0 : uint64_t(max_blk_rows_) * cfg_.idx_head_dim * 2;
 
     const uint32_t local_n = cfg_.layer_end - cfg_.layer_start;
     layer_slot_.resize(local_n, -1);
@@ -1008,6 +1048,90 @@ FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const We
     }
 
     reset_state();
+}
+
+void FlashNextStage::swap_session(Session& s) {
+    k_cache_.swap(s.k);
+    v_cache_.swap(s.v);
+    qsa_ik_cache_.swap(s.index);
+    qsa_blk_k_cache_.swap(s.compressed);
+    gdn_conv_.swap(s.conv);
+    gdn_conv_alt_.swap(s.conv_alt);
+    gdn_ssm_.swap(s.ssm);
+    gdn_ssm_alt_.swap(s.ssm_alt);
+    gdn_conv_side_.swap(s.conv_side);
+    gdn_ssm_side_.swap(s.ssm_side);
+    std::swap(ple_conv_state_, s.ple);
+    std::swap(ple_conv_side_, s.ple_side);
+    if (ple_host_) {
+        auto ctx = ple_host_->get_ctx();
+        ple_host_->reset();
+        ple_host_->set_ctx(s.ple_ctx);
+        s.ple_ctx = std::move(ctx);
+    }
+}
+
+void FlashNextStage::allocate_session(uint32_t capacity) {
+    const uint64_t kv = uint64_t(capacity) * cfg_.kv_heads * cfg_.head_dim * 2;
+    const uint64_t idx = uint64_t(capacity) * cfg_.idx_head_dim * 2;
+    k_cache_.clear();
+    v_cache_.clear();
+    qsa_ik_cache_.clear();
+    qsa_blk_k_cache_.clear();
+    for (size_t i = 0; i < qsa_k_ln_w_dev_.size(); ++i) {
+        k_cache_.emplace_back(dev_, kv);
+        v_cache_.emplace_back(dev_, kv);
+        qsa_ik_cache_.emplace_back(dev_, idx);
+        qsa_blk_k_cache_.emplace_back(dev_, idx / 4);
+        if (capacity) {
+            stream_.zero(k_cache_.back(), 0, kv);
+            stream_.zero(v_cache_.back(), 0, kv);
+            stream_.zero(qsa_blk_k_cache_.back(), 0, idx / 4);
+        }
+    }
+    if (capacity && gdn_conv_.empty()) {
+        const uint64_t cv = uint64_t(cfg_.conv_kernel - 1) * cfg_.conv_dim() * 2;
+        const uint64_t ss = uint64_t(cfg_.lin_v_heads) * cfg_.lin_k_dim * cfg_.lin_v_dim * sizeof(float);
+        const size_t linear = layer_slot_.size() - qsa_k_ln_w_dev_.size();
+        for (size_t i = 0; i < linear; ++i) {
+            gdn_conv_.emplace_back(dev_, cv);
+            gdn_conv_alt_.emplace_back(dev_, cv);
+            gdn_ssm_.emplace_back(dev_, ss);
+            gdn_ssm_alt_.emplace_back(dev_, ss);
+        }
+        gdn_conv_side_.resize(linear);
+        gdn_ssm_side_.resize(linear);
+        for (auto& b : ple_conv_state_) {
+            b = DeviceBuffer(dev_, uint64_t(cfg_.ple_conv_state_len()) * cfg_.hc_hidden() * 2);
+        }
+    }
+    if (capacity) reset_state();
+}
+
+uint64_t FlashNextStage::prefix_bytes(uint32_t pos) const {
+    const uint64_t kv = uint64_t(pos) * cfg_.kv_heads * cfg_.head_dim * 2;
+    const uint64_t index = uint64_t(cfg_.idx_head_dim) * 2;
+    return cp_bytes_ + qsa_k_ln_w_dev_.size() * (2 * kv + (uint64_t(pos) + pos / 4) * index);
+}
+
+void FlashNextStage::transfer_prefix(HostBuffer& host, uint32_t pos, uint32_t checkpoint, bool restore) {
+    const uint64_t kv = uint64_t(pos) * cfg_.kv_heads * cfg_.head_dim * 2;
+    const uint64_t index = uint64_t(cfg_.idx_head_dim) * 2;
+    uint64_t offset = 0;
+    const auto transfer = [&](const DeviceBuffer& buffer, uint64_t bytes) {
+        if (!bytes) return;
+        if (restore) stream_.upload(host, offset, buffer, 0, bytes);
+        else stream_.download(buffer, 0, host, offset, bytes);
+        offset += bytes;
+    };
+    transfer(cp_buf_.at(checkpoint), cp_bytes_);
+    for (size_t i = 0; i < k_cache_.size(); ++i) {
+        transfer(k_cache_[i], kv);
+        transfer(v_cache_[i], kv);
+        transfer(qsa_ik_cache_[i], uint64_t(pos) * index);
+        transfer(qsa_blk_k_cache_[i], uint64_t(pos / 4) * index);
+    }
+    stream_.synchronize();
 }
 
 void FlashNextStage::reset_state() {
@@ -1830,8 +1954,9 @@ Recipe& FlashNextStage::get_qsa_dec_sparse_r(int blk_bidx) {
     GraphBuilder g(dev_);
     Ops o(g);
     const auto q = g.input("q", DType::BF16, {1, NH, HD});
-    const auto kc = g.input("k_cache", DType::BF16, {kv_rows_, NKV, HD});
-    const auto vc = g.input("v_cache", DType::BF16, {kv_rows_, NKV, HD});
+    const uint64_t rows = dynamic_ ? 4 * B : kv_rows_;
+    const auto kc = g.input("k_cache", DType::BF16, {rows, NKV, HD});
+    const auto vc = g.input("v_cache", DType::BF16, {rows, NKV, HD});
     const auto iq = g.input("iq", DType::BF16, {1, INH, IHD});
     const auto blk_k = g.input("blk_k", DType::BF16, {B, IHD});
     const auto start_pos = g.input("start_pos", DType::I32, {1});
@@ -1845,7 +1970,7 @@ Recipe& FlashNextStage::get_qsa_dec_sparse_r(int blk_bidx) {
     const auto out = build_sparse_attn_from_gathered(o, q, k_sel, v_sel, mask_sel, 1, 2052, NH, NKV, HD, "dsa");
     emit_out(g, "attn_out", out);
 
-    slot = g.compile("fn3_qsa_dec_sp_b" + std::to_string(B) + "_c" + std::to_string(kv_rows_));
+    slot = g.compile("fn3_qsa_dec_sp_b" + std::to_string(B) + "_c" + std::to_string(rows));
     return *slot;
 }
 
@@ -1913,8 +2038,9 @@ Recipe& FlashNextStage::get_qsa_idx_topk_r(int s_idx, int blk_bidx) {
     return *slot;
 }
 
-Recipe& FlashNextStage::get_qsa_gather_sparse_attn_r16() {
-    if (qsa_gather_sparse_attn_r16_) return *qsa_gather_sparse_attn_r16_;
+Recipe& FlashNextStage::get_qsa_gather_sparse_attn_r16(int blk_bidx) {
+    auto& recipe = qsa_gather_sparse_attn_r16_[dynamic_ ? blk_bidx : 0];
+    if (recipe) return *recipe;
     const uint64_t R = kSparseBatchR;
     const uint64_t NH = cfg_.heads, NKV = cfg_.kv_heads, HD = cfg_.head_dim;
     const uint32_t top_k_blk = cfg_.idx_budget / cfg_.idx_compress;
@@ -1922,8 +2048,9 @@ Recipe& FlashNextStage::get_qsa_gather_sparse_attn_r16() {
     GraphBuilder g(dev_);
     Ops o(g);
     const auto q = g.input("q", DType::BF16, {R, NH, HD});
-    const auto kc = g.input("k_cache", DType::BF16, {kv_rows_, NKV, HD});
-    const auto vc = g.input("v_cache", DType::BF16, {kv_rows_, NKV, HD});
+    const uint64_t rows = dynamic_ ? 4 * qsa_blk_bucket_size(blk_bidx) : kv_rows_;
+    const auto kc = g.input("k_cache", DType::BF16, {rows, NKV, HD});
+    const auto vc = g.input("v_cache", DType::BF16, {rows, NKV, HD});
     const auto top_ids = g.input("top_ids", DType::I32, {R, top_k_blk});
     const auto top_vals = g.input("top_vals", DType::F32, {R, top_k_blk});
     const auto start_pos = g.input("start_pos", DType::I32, {1});
@@ -1936,8 +2063,8 @@ Recipe& FlashNextStage::get_qsa_gather_sparse_attn_r16() {
     const auto out = build_sparse_attn_from_gathered(o, q, k_sel, v_sel, mask_sel, R, 2052, NH, NKV, HD, "gsa");
     emit_out(g, "attn_out", out);
 
-    qsa_gather_sparse_attn_r16_ = g.compile("fn3_qsa_gsattn_r16_c" + std::to_string(kv_rows_));
-    return *qsa_gather_sparse_attn_r16_;
+    recipe = g.compile("fn3_qsa_gsattn_r16_c" + std::to_string(rows));
+    return *recipe;
 }
 
 Recipe& FlashNextStage::get_qsa_post_moe_1_r() {
@@ -2057,10 +2184,11 @@ Recipe& FlashNextStage::get_qsa_decode_full_r(int mode_idx) {
     const auto kn_w = g.input("attn.kn", DType::BF16, {HD});
     const auto iqn_w = g.input("idx.qn", DType::BF16, {IHD});
     const auto k_ln_w = g.input("k_ln_w", DType::F32, {IHD});
-    const auto kc = g.input("k_cache", DType::BF16, {is_sparse ? kv_rows_ : KV_dense, NKV, HD});
-    const auto vc = g.input("v_cache", DType::BF16, {is_sparse ? kv_rows_ : KV_dense, NKV, HD});
-    const auto ikc = g.input("ik_cache", DType::BF16, {kv_rows_, IHD});
-    const auto blkc = g.input("blk_k", DType::BF16, {is_sparse ? B_sparse : max_blk_rows_, IHD});
+    const uint64_t rows = dynamic_ ? 4 * (is_sparse ? B_sparse : qsa_blk_bucket_size(0)) : kv_rows_;
+    const auto kc = g.input("k_cache", DType::BF16, {is_sparse ? rows : KV_dense, NKV, HD});
+    const auto vc = g.input("v_cache", DType::BF16, {is_sparse ? rows : KV_dense, NKV, HD});
+    const auto ikc = g.input("ik_cache", DType::BF16, {rows, IHD});
+    const auto blkc = g.input("blk_k", DType::BF16, {is_sparse ? B_sparse : rows / 4, IHD});
 
     HcPreOut ahc;
     TensorId qg_raw, k_raw, v_raw, iq_raw, ik_raw;
@@ -2190,7 +2318,7 @@ Recipe& FlashNextStage::get_qsa_decode_full_r(int mode_idx) {
     emit_out(g, "hyper_out", build_gated_residual_inject(o, cfg_, 1, hyper_mid, moe_out, mhc.inj_w, "minj"));
 
     const char* pfx = cfg_.dense_fp8_selective ? "fn8s_qsa_dec_full_m" : (cfg_.dense_fp8 ? "fn8c_qsa_dec_full_m" : "fn8b_qsa_dec_full_m");
-    slot = g.compile(std::string(pfx) + std::to_string(mode_idx) + "_c" + std::to_string(kv_rows_) + "_r" + std::to_string(rope_rows_));
+    slot = g.compile(std::string(pfx) + std::to_string(mode_idx) + "_c" + std::to_string(rows) + "_r" + std::to_string(rope_rows_));
     return *slot;
 }
 
@@ -2201,6 +2329,10 @@ void FlashNextStage::ensure_qsa_dec_full_cache(int mode_idx) {
     qc.hyper_in = r.tensor_index("hyper_in");
     qc.hyper_out = r.tensor_index("hyper_out");
     qc.cur_pos = r.tensor_index("cur_pos");
+    qc.key = r.tensor_index("k_cache");
+    qc.value = r.tensor_index("v_cache");
+    qc.index = r.tensor_index("ik_cache");
+    qc.compressed = r.tensor_index("blk_k");
     qc.qsa_mask = (mode_idx < 3) ? r.tensor_index("qsa_mask") : size_t(-1);
     qc.addrs.assign(k_cache_.size(), std::vector<uint64_t>(r.tensors().size(), 0));
     const uint64_t half_gu_bytes = uint64_t(cfg_.num_experts / 2) * (2 * cfg_.moe_inter) * cfg_.hidden;
@@ -2213,10 +2345,6 @@ void FlashNextStage::ensure_qsa_dec_full_cache(int mode_idx) {
         set_b({"cos_tab", &cos_tab_, 0});
         set_b({"sin_tab", &sin_tab_, 0});
         set_b({"k_ln_w", &qsa_k_ln_w_dev_[slot], 0});
-        set_b({"k_cache", &k_cache_[slot], 0});
-        set_b({"v_cache", &v_cache_[slot], 0});
-        set_b({"ik_cache", &qsa_ik_cache_[slot], 0});
-        set_b({"blk_k", &qsa_blk_k_cache_[slot], 0});
         set_b(w_.bind("ahc.norm", L(layer, "ahc.norm")));
         set_b(w_.bind("attn.qn", L(layer, "attn.qn")));
         set_b(w_.bind("attn.kn", L(layer, "attn.kn")));
@@ -2284,6 +2412,10 @@ void FlashNextStage::run_qsa_decode_full(uint32_t layer, uint32_t pos, const Dev
     addrs[qc.hyper_in] = rx_in ? (rx_in->address() + rx_off) : hyper_buf_[cur_hyper_].address();
     addrs[qc.hyper_out] = hyper_buf_[next_h].address();
     addrs[qc.cur_pos] = pos_table_dev_.address() + uint64_t(pos) * 128ULL;
+    addrs[qc.key] = k_cache_[qslot].address();
+    addrs[qc.value] = v_cache_[qslot].address();
+    addrs[qc.index] = qsa_ik_cache_[qslot].address();
+    addrs[qc.compressed] = qsa_blk_k_cache_[qslot].address();
     if (qc.qsa_mask != size_t(-1)) {
         const uint32_t KV = kv_bucket_size(mode_idx);
         const uint32_t stride = (mode_idx == 2) ? kQsaMaskStride2 : KV;
@@ -3744,7 +3876,7 @@ void FlashNextStage::run_qsa_layer(uint32_t layer, uint32_t S, uint32_t pos,
                 const uint64_t q_row_bytes = uint64_t(cfg_.heads) * cfg_.head_dim * 2ULL;
                 const uint64_t top_row_bytes = 512ULL * 4ULL;
                 for (uint32_t r0 = 0; r0 < S; r0 += kSparseBatchR) {
-                    get_qsa_gather_sparse_attn_r16().enqueue(stream_, {
+                    get_qsa_gather_sparse_attn_r16(blk_bidx).enqueue(stream_, {
                         {"q", &qsa_q_, uint64_t(r0) * q_row_bytes},
                         {"k_cache", &k_cache_[qslot], 0},
                         {"v_cache", &v_cache_[qslot], 0},
@@ -4061,6 +4193,11 @@ run_head_label:
 
 std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt) {
     if (opt.pci0 == opt.pci1) throw std::invalid_argument("PP=2 requires two different PCI addresses");
+    const bool dynamic = opt.slots > 1 || opt.host_cache_bytes > 0;
+    if (!opt.slots || opt.slots > 8) throw std::invalid_argument("PP supports 1–8 sessions");
+    if (dynamic && (std::getenv("G2FN_FULL_MEGA") || std::getenv("G2FN_BLOCK4"))) {
+        throw std::invalid_argument("Multiple sessions require the fused per-layer decode graphs");
+    }
     auto pack0 = std::make_unique<WeightPack>(opt.stage0_pack);
     auto pack1 = std::make_unique<WeightPack>(opt.stage1_pack);
     const auto left = nlohmann::json::parse(pack0->header_json());
@@ -4101,7 +4238,15 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
             std::fprintf(stderr, "[Rank1 %s] Uploaded stage1 pack: %.2f GiB in %.2fs (%.2f GiB/s)\n",
                          opt.pci1.c_str(), st.gib, st.seconds, st.gib_per_s());
 
-            FlashNextStage stage1(dev1, stream1, *pack1, nullptr, opt.max_ctx);
+            FlashNextStage stage1(dev1, stream1, *pack1, nullptr, opt.max_ctx, dynamic);
+            std::vector<FlashNextStage::Session> stage_sessions(dynamic ? opt.slots : 0);
+            std::vector<MtpDraft::Session> draft_sessions(dynamic ? opt.slots : 0);
+            uint32_t selected = 0;
+            struct HostState {
+                HostBuffer data;
+                uint32_t rows = 0;
+            };
+            std::map<uint32_t, HostState> host_prefixes;
             std::unique_ptr<WeightPack> draft_pack;
             std::unique_ptr<MtpDraft> mtp;
             DeviceBuffer previous_residual;
@@ -4112,6 +4257,7 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                 draft_pack = std::make_unique<WeightPack>(opt.mtp_pack);
                 draft_pack->upload(dev1, stream1);
                 mtp = std::make_unique<MtpDraft>(dev1, stream1, *draft_pack, *pack1, opt.max_ctx);
+                if (dynamic) mtp->allocate_session(0);
                 previous_residual = DeviceBuffer(dev1, step_bytes);
                 draft_checkpoints = DeviceBuffer(dev1, step_bytes * draft_cp_rows.size());
             }
@@ -4133,8 +4279,63 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                     stage1.reset_state();
                     if (mtp) {
                         mtp->rewind(0);
-                        draft_cp_rows.fill(-1);
+                        if (!dynamic) draft_cp_rows.fill(-1);
                     }
+                    p2p->rank1_signal_done();
+                    continue;
+                }
+                if (request.cmd == P2PCmd::SELECT_SESSION) {
+                    stage1.swap_session(stage_sessions.at(selected));
+                    if (mtp) {
+                        auto& old = draft_sessions.at(selected);
+                        mtp->swap_session(old);
+                        std::swap(previous_residual, old.residual);
+                    }
+                    selected = request.seq_len;
+                    stage1.swap_session(stage_sessions.at(selected));
+                    if (mtp) {
+                        auto& next = draft_sessions.at(selected);
+                        mtp->swap_session(next);
+                        std::swap(previous_residual, next.residual);
+                    }
+                    p2p->rank1_signal_done();
+                    continue;
+                }
+                if (request.cmd == P2PCmd::ALLOCATE_SESSION) {
+                    stage1.allocate_session(request.seq_len);
+                    if (mtp) {
+                        mtp->allocate_session(request.seq_len);
+                        if (request.seq_len && !previous_residual.size()) {
+                            previous_residual = DeviceBuffer(dev1, step_bytes);
+                        }
+                    }
+                    p2p->rank1_signal_done();
+                    continue;
+                }
+                if (request.cmd == P2PCmd::SAVE_HOST_PREFIX || request.cmd == P2PCmd::RESTORE_HOST_PREFIX) {
+                    const bool restore = request.cmd == P2PCmd::RESTORE_HOST_PREFIX;
+                    const uint32_t checkpoint = uint32_t(request.save_cp_slot);
+                    const uint64_t target_bytes = stage1.prefix_bytes(request.pos);
+                    if (!restore) {
+                        const uint32_t rows = mtp ? uint32_t(draft_cp_rows.at(checkpoint)) : 0;
+                        const uint64_t extra = mtp ? mtp->prefix_bytes(rows) + step_bytes : 0;
+                        host_prefixes.emplace(request.seq_len, HostState{HostBuffer(dev1, target_bytes + extra), rows});
+                    }
+                    auto& prefix = host_prefixes.at(request.seq_len);
+                    stage1.transfer_prefix(prefix.data, request.pos, checkpoint, restore);
+                    if (mtp) {
+                        mtp->transfer_prefix(prefix.data, target_bytes, prefix.rows, restore);
+                        const uint64_t offset = target_bytes + mtp->prefix_bytes(prefix.rows);
+                        if (restore) stream1.upload(prefix.data, offset, previous_residual, 0, step_bytes);
+                        else stream1.download(draft_checkpoints, step_bytes * checkpoint, prefix.data, offset, step_bytes);
+                    }
+                    if (restore) stage1.restore_checkpoint(checkpoint);
+                    stream1.synchronize();
+                    p2p->rank1_signal_done();
+                    continue;
+                }
+                if (request.cmd == P2PCmd::ERASE_HOST_PREFIX) {
+                    host_prefixes.erase(request.seq_len);
                     p2p->rank1_signal_done();
                     continue;
                 }
@@ -4183,7 +4384,7 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                     if (request.save_cp_slot >= 0) save_draft_checkpoint(uint32_t(request.save_cp_slot));
                     const uint32_t pos_after = request.pos + vlen;
                     if (request.compute_head && !request.need_logits && !request.defer_draft &&
-                        opt.max_ctx - pos_after >= 2) {
+                        opt.max_ctx - pos_after >= 2 && (!dynamic || pos_after <= mtp->capacity())) {
                         const auto restore = mtp->size();
                         result.draft_token = mtp->predict(previous_residual, 0, token);
                         mtp->rewind(restore);
@@ -4204,6 +4405,10 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
     auto engine = std::unique_ptr<DualCardFlashNext>(new DualCardFlashNext());
     engine->overlap_prefill_ = opt.overlap_prefill;
     engine->mtp_enabled_ = !opt.mtp_pack.empty();
+    engine->stage1_config_ = cfg1;
+    engine->host_cache_limit_ = opt.host_cache_bytes;
+    engine->host_cache_min_tokens_ = opt.host_cache_min_tokens;
+    if (dynamic) engine->sessions_.resize(opt.slots);
     engine->p2p_ = std::move(p2p);
     engine->dev0_ = std::make_unique<Device>(opt.pci0);
     engine->stream0_ = std::make_unique<Stream>(*engine->dev0_);
@@ -4218,10 +4423,10 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                  opt.pci0.c_str(), st.gib, st.seconds, st.gib_per_s());
 
     if (!opt.ple_meta_json.empty()) {
-        engine->ple_ = std::make_unique<HostPleTable>(opt.ple_meta_json, opt.populate_ple);
+        engine->ple_ = std::make_unique<HostPleTable>(opt.ple_meta_json, opt.populate_ple, 16, opt.ple_local_copy);
     }
     engine->stage0_ = std::make_unique<FlashNextStage>(*engine->dev0_, *engine->stream0_,
-                                                       *engine->pack0_, engine->ple_.get(), opt.max_ctx);
+                                                       *engine->pack0_, engine->ple_.get(), opt.max_ctx, dynamic);
     engine->stage0_->warmup_recipes();
     engine->p2p_->init_device_channel(*engine->dev0_);
     if (opt.verify_p2p) {
@@ -4248,6 +4453,105 @@ void DualCardFlashNext::reset() {
     next_cp_slot_ = 0;
     draft_token_ = -1;
     draft_seed_ = -1;
+    prompt_pos_ = 0;
+}
+
+uint32_t DualCardFlashNext::session_capacity(uint32_t tokens) {
+    return std::bit_ceil(std::max(4096u, tokens));
+}
+
+void DualCardFlashNext::select_session(uint32_t slot) {
+    if (selected_ == slot) return;
+    auto swap = [&](Session& s) {
+        stage0_->swap_session(s.device);
+        active_tokens_.swap(s.tokens);
+        checkpoints_.swap(s.checkpoints);
+        std::swap(next_cp_slot_, s.next_checkpoint);
+        std::swap(session_rows_, s.capacity);
+        std::swap(prompt_pos_, s.prompt_pos);
+        std::swap(draft_token_, s.draft_token);
+        std::swap(draft_seed_, s.draft_seed);
+    };
+    p2p_->rank0_control({.cmd = P2PCmd::SELECT_SESSION, .seq_len = slot}, [&] {
+        swap(sessions_.at(selected_));
+        swap(sessions_.at(slot));
+        selected_ = slot;
+    });
+}
+
+void DualCardFlashNext::configure_session(uint32_t capacity) {
+    if (session_rows_ == capacity) return;
+    const P2PRequest request{.cmd = P2PCmd::ALLOCATE_SESSION, .seq_len = capacity};
+    p2p_->rank0_control(request, [&] { stage0_->allocate_session(capacity); });
+    session_rows_ = capacity;
+    active_tokens_.clear();
+    checkpoints_.clear();
+    next_cp_slot_ = prompt_pos_ = 0;
+    draft_token_ = draft_seed_ = -1;
+}
+
+void DualCardFlashNext::discard_session() { configure_session(0); }
+
+uint32_t DualCardFlashNext::session_match(uint32_t slot, std::span<const int32_t> ids) const {
+    const auto& tokens = slot == selected_ ? active_tokens_ : sessions_.at(slot).tokens;
+    const auto& checkpoints = slot == selected_ ? checkpoints_ : sessions_.at(slot).checkpoints;
+    const size_t common = std::min(tokens.size(), ids.empty() ? 0 : ids.size() - 1);
+    const auto stop = std::mismatch(tokens.begin(), tokens.begin() + common, ids.begin()).first;
+    const uint32_t matched = uint32_t(stop - tokens.begin());
+    uint32_t best = 0;
+    for (const auto& cp : checkpoints) {
+        if (cp.pos <= matched) best = std::max(best, cp.pos);
+    }
+    return best;
+}
+
+void DualCardFlashNext::offload_session() {
+    if (!host_cache_limit_ || prompt_pos_ < host_cache_min_tokens_) return;
+    const CpEntry* saved = nullptr;
+    for (const auto& cp : checkpoints_) {
+        if (cp.pos > prompt_pos_ || cp.pos < host_cache_min_tokens_) continue;
+        if (!saved || (cp.pos < prompt_pos_ && (saved->pos == prompt_pos_ || cp.pos > saved->pos))) saved = &cp;
+    }
+    if (!saved || saved->pos > active_tokens_.size()) return;
+    const uint32_t pos = saved->pos;
+    const auto tokens = std::span(active_tokens_).first(pos);
+    for (auto it = host_cache_.begin(); it != host_cache_.end(); ++it) {
+        if (std::ranges::equal(it->tokens, tokens)) {
+            host_cache_.splice(host_cache_.begin(), host_cache_, it);
+            return;
+        }
+    }
+    const uint64_t local = stage0_->prefix_bytes(pos);
+    const auto& c = stage1_config_;
+    const size_t qsa = std::count(c.is_qsa.begin() + c.layer_start, c.is_qsa.begin() + c.layer_end, true);
+    const uint64_t linear = c.layer_end - c.layer_start - qsa;
+    const uint64_t row = uint64_t(c.kv_heads) * c.head_dim * 2;
+    const uint64_t index = uint64_t(c.idx_head_dim) * 2;
+    const uint64_t checkpoint = linear * (uint64_t(c.conv_kernel - 1) * c.conv_dim() * 2 +
+        uint64_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim * sizeof(float)) +
+        uint64_t(c.ple_conv_state_len()) * c.hc_hidden() * 2;
+    const uint64_t bytes = local + checkpoint + qsa * (2 * pos * row + (uint64_t(pos) + pos / 4) * index)
+        + (mtp_enabled_ ? 2 * pos * row + c.hc_hidden() * 2 : 0);
+    if (bytes > host_cache_limit_) return;
+    while (host_cache_used_ > host_cache_limit_ - bytes) {
+        const auto& old = host_cache_.back();
+        p2p_->rank0_control({.cmd = P2PCmd::ERASE_HOST_PREFIX, .seq_len = old.id});
+        host_cache_used_ -= old.bytes;
+        host_cache_.pop_back();
+    }
+    HostPrefix entry;
+    entry.id = next_host_id_++;
+    entry.tokens.assign(tokens.begin(), tokens.end());
+    entry.ple = stage0_->checkpoint_ple(saved->slot);
+    entry.bytes = bytes;
+    entry.data = HostBuffer(*dev0_, local);
+    p2p_->rank0_control({.cmd = P2PCmd::SAVE_HOST_PREFIX, .pos = pos, .seq_len = entry.id,
+                        .save_cp_slot = int32_t(saved->slot)}, [&] {
+        stage0_->transfer_prefix(entry.data, pos, saved->slot, false);
+    });
+    host_cache_.push_front(std::move(entry));
+    host_cache_used_ += bytes;
+    std::fprintf(stderr, "[KV] offload tokens=%u host_cache=%.3f GiB\n", pos, double(host_cache_used_) / (1ull << 30));
 }
 
 uint32_t DualCardFlashNext::alloc_cp_slot(uint32_t pos) {
@@ -4255,7 +4559,9 @@ uint32_t DualCardFlashNext::alloc_cp_slot(uint32_t pos) {
     for (const auto& e : checkpoints_) {
         if (e.pos == pos) return e.slot;
     }
-    const uint32_t slot = next_cp_slot_ % (FlashNextStage::kMaxCheckpoints - uint32_t(mtp_enabled_));
+    const uint32_t total = FlashNextStage::kMaxCheckpoints - uint32_t(mtp_enabled_);
+    const uint32_t count = sessions_.empty() ? total : total / uint32_t(sessions_.size());
+    const uint32_t slot = selected_ * count + next_cp_slot_ % count;
     next_cp_slot_++;
     // Remove any previous entry pointing to this slot
     checkpoints_.erase(std::remove_if(checkpoints_.begin(), checkpoints_.end(),
@@ -4294,6 +4600,7 @@ int32_t DualCardFlashNext::prefill_range(std::span<const int32_t> prompt_ids, ui
             else if (rem >= FlashNextStage::kMidChunk64) { count = pad_S = FlashNextStage::kMidChunk64; }
             else if (rem >= 6u) { count = rem; pad_S = FlashNextStage::kMidChunk64; }
         }
+        if (session_rows_ && pos + pad_S > session_rows_) count = pad_S = 1;
 
         const bool final = (pos + count == size);
         const uint32_t end_pos = pos + count;
@@ -4337,6 +4644,7 @@ int32_t DualCardFlashNext::prefill_range(std::span<const int32_t> prompt_ids, ui
         std::memcpy(last_logits_out, p2p_->mailbox()->logits, uint64_t(vocab_size()) * sizeof(float));
     }
     active_tokens_.assign(prompt_ids.begin(), prompt_ids.end());
+    prompt_pos_ = uint32_t(prompt_ids.size());
 
     if (out_total_ms) *out_total_ms = double(steady_ns() - start) / 1e6;
     if (out_p2p_ms) *out_p2p_ms = total_p2p;
@@ -4384,6 +4692,34 @@ int32_t DualCardFlashNext::prefill_cached(std::span<const int32_t> prompt_ids, f
             best_pos = cp.pos;
             best_slot = int(cp.slot);
         }
+    }
+
+    auto host = host_cache_.end();
+    for (auto it = host_cache_.begin(); it != host_cache_.end(); ++it) {
+        const uint32_t count = uint32_t(it->tokens.size());
+        if (count > best_pos && count < prompt_ids.size() &&
+            std::ranges::equal(it->tokens, prompt_ids.first(count))) {
+            best_pos = count;
+            host = it;
+        }
+    }
+    if (host != host_cache_.end()) {
+        reset();
+        const uint32_t checkpoint = alloc_cp_slot(best_pos);
+        p2p_->rank0_control({.cmd = P2PCmd::RESTORE_HOST_PREFIX, .pos = best_pos, .seq_len = host->id,
+                            .save_cp_slot = int32_t(checkpoint)}, [&] {
+            stage0_->transfer_prefix(host->data, best_pos, checkpoint, true);
+            stage0_->checkpoint_ple(checkpoint, host->ple);
+            stage0_->restore_checkpoint(checkpoint);
+        });
+        // Rank 1 now has the restored live GDN and MTP state. Refresh the checkpoint metadata too.
+        p2p_->rank0_save_cp(checkpoint, best_pos);
+        active_tokens_ = host->tokens;
+        host_cache_.splice(host_cache_.begin(), host_cache_, host);
+        ++host_cache_hits_;
+        std::fprintf(stderr, "[KV] restore tokens=%u hits=%llu\n", best_pos, static_cast<unsigned long long>(host_cache_hits_));
+        if (out_cached_tokens) *out_cached_tokens = best_pos;
+        return prefill_range(prompt_ids, best_pos, last_logits_out, out_total_ms, out_p2p_ms, out_overlap_ms, should_cancel);
     }
 
     if (best_slot >= 0) {

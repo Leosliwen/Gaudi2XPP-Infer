@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -18,6 +19,11 @@ enum class P2PCmd : uint32_t {
     VERIFY = 4,     // Check the direct DMA payload before inference
     SAVE_CP = 5,    // Save HBM prefix checkpoint (pos = token pos, seq_len = slot)
     RESTORE_CP = 6, // Restore HBM prefix checkpoint (seq_len = slot)
+    SELECT_SESSION = 7,
+    ALLOCATE_SESSION = 8,
+    SAVE_HOST_PREFIX = 9,
+    RESTORE_HOST_PREFIX = 10,
+    ERASE_HOST_PREFIX = 11,
 };
 
 static constexpr uint32_t kMaxVocabLogits = 262144;
@@ -84,6 +90,7 @@ public:
     void rank0_reset();
     void rank0_save_cp(uint32_t slot, uint32_t pos);
     void rank0_restore_cp(uint32_t slot);
+    void rank0_control(const P2PRequest& request, const std::function<void()>& local = {});
     void rank0_shutdown() noexcept;
 
     P2PRequest rank1_wait_cmd();

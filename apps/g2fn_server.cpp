@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -63,8 +65,144 @@ void usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --model-dir DIR --stage0 PATH --stage1 PATH [--ple-meta PATH]\n"
         "          [--host 0.0.0.0] [--port 8000] [--served-model-name NAME]\n"
-        "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192] [--populate-ple] [--verify-p2p] [--mtp PATH]\n", prog);
+        "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192] [--populate-ple | --ple-local-copy]\n"
+        "          [--verify-p2p] [--mtp PATH] [--slots 1] [--kv-pool-tokens N] [--kv-offload-gib N] [--kv-offload-min-tokens N]\n", prog);
 }
+
+// Admission and other sessions can line up while an inference step owns the engine.
+class TicketMutex {
+public:
+    void lock() {
+        std::unique_lock lock(mu_);
+        const uint64_t ticket = next_++;
+        cv_.wait(lock, [&] { return serving_ == ticket; });
+    }
+    void unlock() {
+        {
+            std::lock_guard lock(mu_);
+            ++serving_;
+        }
+        cv_.notify_all();
+    }
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    uint64_t next_ = 0, serving_ = 0;
+};
+
+class SessionPool {
+public:
+    SessionPool(g2e::DualCardFlashNext& engine, uint32_t slots, uint32_t budget, bool dynamic)
+        : engine_(engine), slots_(slots), budget_(budget), dynamic_(dynamic) {}
+
+    class Lease {
+    public:
+        Lease(SessionPool& owner, uint32_t slot) : owner_(owner), slot_(slot) {}
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        ~Lease() { owner_.release(slot_, retain_); }
+
+        template <class F>
+        decltype(auto) run(F work) {
+            std::unique_lock lock(owner_.mu_);
+            if (owner_.dynamic_) owner_.engine_.select_session(slot_);
+            return work();
+        }
+
+        void retain() { retain_ = true; }
+    private:
+        SessionPool& owner_;
+        uint32_t slot_;
+        bool retain_ = false;
+    };
+
+    Lease acquire(std::span<const int32_t> ids, uint32_t max_tokens) {
+        const uint32_t want = dynamic_ ? g2e::DualCardFlashNext::session_capacity(uint32_t(ids.size()) + max_tokens) : 0;
+        std::unique_lock lock(mu_);
+        ++queued_;
+        cv_.wait(lock, [&] { return running_ < slots_.size() && active_rows_ + want <= budget_; });
+        --queued_;
+        uint32_t selected = uint32_t(slots_.size());
+        uint32_t best = 0;
+        for (uint32_t i = 0; i < slots_.size(); ++i) {
+            const auto& s = slots_[i];
+            if (s.busy) continue;
+            const uint32_t matched = dynamic_ && s.rows >= want ? engine_.session_match(i, ids) : 0;
+            if (selected == slots_.size() || matched > best ||
+                (matched == best && s.used < slots_[selected].used)) {
+                selected = i;
+                best = matched;
+            }
+        }
+        auto& current = slots_[selected];
+        if (dynamic_) {
+            const bool reuse = best && active_rows_ + current.rows <= budget_;
+            const uint32_t cap = reuse ? current.rows : want;
+            while (resident_rows_ - current.rows + cap > budget_) {
+                uint32_t victim = uint32_t(slots_.size());
+                for (uint32_t i = 0; i < slots_.size(); ++i) {
+                    const auto& s = slots_[i];
+                    if (i != selected && !s.busy && s.rows && (victim == slots_.size() || s.used < slots_[victim].used)) victim = i;
+                }
+                if (victim == slots_.size()) throw std::logic_error("KV budget exhausted with no idle session");
+                engine_.select_session(victim);
+                engine_.offload_session();
+                engine_.discard_session();
+                resident_rows_ -= std::exchange(slots_[victim].rows, 0);
+            }
+            engine_.select_session(selected);
+            if (!reuse && current.rows) engine_.offload_session();
+            engine_.configure_session(cap);
+            resident_rows_ = resident_rows_ - current.rows + cap;
+            current.rows = cap;
+        }
+        current.busy = true;
+        active_rows_ += current.rows;
+        peak_ = std::max(peak_, ++running_);
+        return Lease(*this, selected);
+    }
+
+    json stats() {
+        std::lock_guard lock(mu_);
+        return {{"slots", slots_.size()}, {"active", running_}, {"peak_active", peak_}, {"queued", queued_},
+                {"kv_pool_tokens", budget_}, {"resident_capacity_tokens", resident_rows_},
+                {"active_capacity_tokens", active_rows_}, {"host_cache_bytes", engine_.host_cache_size()},
+                {"host_cache_hits", engine_.host_cache_hits()}};
+    }
+
+private:
+    void release(uint32_t slot, bool retain) noexcept {
+        std::lock_guard lock(mu_);
+        auto& s = slots_[slot];
+        active_rows_ -= s.rows;
+        if (dynamic_ && !retain) {
+            try {
+                engine_.select_session(slot);
+                engine_.discard_session();
+                resident_rows_ -= std::exchange(s.rows, 0);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[KV] session cleanup error: %s\n", e.what());
+            }
+        }
+        s.busy = false;
+        s.used = ++clock_;
+        --running_;
+        cv_.notify_all();
+    }
+    struct Slot {
+        uint32_t rows = 0;
+        uint64_t used = 0;
+        bool busy = false;
+    };
+    g2e::DualCardFlashNext& engine_;
+    std::vector<Slot> slots_;
+    uint32_t budget_;
+    bool dynamic_;
+    TicketMutex mu_;
+    std::condition_variable_any cv_;
+    uint64_t clock_ = 0;
+    uint32_t running_ = 0, peak_ = 0, queued_ = 0, active_rows_ = 0, resident_rows_ = 0;
+};
 
 }  // namespace
 
@@ -74,6 +212,7 @@ int main(int argc, char** argv) try {
     int port = 8000;
     std::string served_name = "Qwen3.8-Flash-Next-FP8";
     g2e::DualCardFlashNext::Options opt;
+    uint32_t kv_pool_tokens = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -92,6 +231,15 @@ int main(int argc, char** argv) try {
         else if (a == "--pci1") opt.pci1 = need();
         else if (a == "--max-ctx") opt.max_ctx = uint32_t(std::stoul(need()));
         else if (a == "--populate-ple") opt.populate_ple = true;
+        else if (a == "--ple-local-copy") opt.ple_local_copy = true;
+        else if (a == "--slots") opt.slots = uint32_t(std::stoul(need()));
+        else if (a == "--kv-pool-tokens") kv_pool_tokens = uint32_t(std::stoul(need()));
+        else if (a == "--kv-offload-min-tokens") opt.host_cache_min_tokens = uint32_t(std::stoul(need()));
+        else if (a == "--kv-offload-gib") {
+            const double gib = std::stod(need());
+            if (!std::isfinite(gib) || gib < 0 || gib > 1024) throw std::invalid_argument("invalid --kv-offload-gib");
+            opt.host_cache_bytes = uint64_t(gib * (1ull << 30));
+        }
         else if (a == "--verify-p2p") opt.verify_p2p = true;
         else if (a == "--mtp") opt.mtp_pack = need();
         else { usage(argv[0]); return 2; }
@@ -102,7 +250,11 @@ int main(int argc, char** argv) try {
         return 2;
     }
 
+    const uint32_t longest = g2e::DualCardFlashNext::session_capacity(opt.max_ctx);
+    if (!kv_pool_tokens) kv_pool_tokens = longest;
+    if (kv_pool_tokens < longest) throw std::invalid_argument("KV pool must fit at least one maximum-length request");
     auto engine = g2e::DualCardFlashNext::launch(opt);
+    SessionPool sessions(*engine, opt.slots, kv_pool_tokens, opt.slots > 1 || opt.host_cache_bytes > 0);
     g2e::Tokenizer tok(model_dir + "/tokenizer.json");
     std::unique_ptr<g2e::ChatTemplate> tmpl;
     {
@@ -115,19 +267,19 @@ int main(int argc, char** argv) try {
 
     const int32_t eos0 = tok.token_id("<|im_end|>");
     const int32_t eos1 = tok.token_id("<|endoftext|>");
-    std::mutex engine_mu;
-    std::vector<float> logits(engine->vocab_size());
-    const auto log_drafts = [&](uint64_t before_proposed, uint64_t before_accepted) {
+    const auto log_drafts = [&](uint64_t proposed, uint64_t accepted) {
         if (opt.mtp_pack.empty()) return;
         std::fprintf(stderr, "[MTP] accepted=%llu proposed=%llu\n",
-                     static_cast<unsigned long long>(engine->draft_accepted() - before_accepted),
-                     static_cast<unsigned long long>(engine->draft_attempted() - before_proposed));
+                     static_cast<unsigned long long>(accepted), static_cast<unsigned long long>(proposed));
     };
 
     httplib::Server svr;
 
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("{\"status\":\"ok\"}", "application/json");
+    });
+    svr.Get("/stats", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(sessions.stats().dump(), "application/json");
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
@@ -236,14 +388,16 @@ int main(int argc, char** argv) try {
         const int64_t created = std::time(nullptr);
 
         if (!stream) {
-            std::lock_guard lock(engine_mu);
-            const auto before_proposed = engine->draft_attempted();
-            const auto before_accepted = engine->draft_accepted();
+            auto lease = sessions.acquire(ids, max_tokens);
+            uint64_t proposed = 0, accepted = 0;
             std::mt19937_64 rng(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
             const bool sampled = (temperature > 1e-6f);
+            std::vector<float> logits(sampled ? engine->vocab_size() : 0);
             uint32_t cached_toks = 0;
             double pref_ms = 0.0;
-            int32_t next_tok = engine->prefill_cached(ids, sampled ? logits.data() : nullptr, &cached_toks, &pref_ms);
+            int32_t next_tok = lease.run([&] {
+                return engine->prefill_cached(ids, sampled ? logits.data() : nullptr, &cached_toks, &pref_ms);
+            });
             if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
 
             const auto t_dec0 = std::chrono::steady_clock::now();
@@ -268,19 +422,26 @@ int main(int argc, char** argv) try {
                 if (comp_toks >= max_tokens || pos >= opt.max_ctx - 1) break;
                 if (!sampled && !opt.mtp_pack.empty()) {
                     const bool room = max_tokens - comp_toks >= 2 && opt.max_ctx - pos >= 3;
-                    const auto decoded = engine->decode_greedy(next_tok, pos++, room);
+                    const auto decoded = lease.run([&] {
+                        const auto before = engine->draft_attempted();
+                        const auto result = engine->decode_greedy(next_tok, pos++, room);
+                        proposed += engine->draft_attempted() - before;
+                        accepted += result.accepted >= 0;
+                        return result;
+                    });
                     next_tok = decoded.next;
                     if (decoded.accepted >= 0) {
                         ++pos;
                         if (!emit_token(decoded.accepted)) break;
                     }
                 } else {
-                    next_tok = engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr);
+                    next_tok = lease.run([&] { return engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr); });
                     if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
                 }
             }
-            engine->checkpoint_current();
-            log_drafts(before_proposed, before_accepted);
+            lease.run([&] { engine->checkpoint_current(); });
+            lease.retain();
+            log_drafts(proposed, accepted);
             const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
             const uint32_t new_prompt = uint32_t(ids.size()) - cached_toks;
             std::fprintf(stderr, "[REQ] non-stream prompt=%zu (cached=%u, new=%u) prefill=%.1f ms (%.1f tok/s) | decode=%d tok in %.1f ms (%.1f tok/s)\n",
@@ -315,11 +476,11 @@ int main(int argc, char** argv) try {
             res.set_header("Cache-Control", "no-cache");
             res.set_header("X-Accel-Buffering", "no");
             res.set_chunked_content_provider("text/event-stream", [&, ids, cid, created, max_tokens, temperature, top_p, top_k, enable_thinking, tools, include_usage](size_t, httplib::DataSink& sink) {
-                std::lock_guard lock(engine_mu);
-                const auto before_proposed = engine->draft_attempted();
-                const auto before_accepted = engine->draft_accepted();
+                auto lease = sessions.acquire(ids, max_tokens);
+                uint64_t proposed = 0, accepted = 0;
                 std::mt19937_64 rng(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
                 const bool sampled = (temperature > 1e-6f);
+                std::vector<float> logits(sampled ? engine->vocab_size() : 0);
                 uint32_t cached_toks = 0;
                 double pref_ms = 0.0;
                 bool client_gone = false;
@@ -327,8 +488,10 @@ int main(int argc, char** argv) try {
                     if (sink.is_writable && !sink.is_writable()) { client_gone = true; return true; }
                     return false;
                 };
-                int32_t next_tok = engine->prefill_cached(ids, sampled ? logits.data() : nullptr,
-                                                          &cached_toks, &pref_ms, nullptr, nullptr, check_cancel);
+                int32_t next_tok = lease.run([&] {
+                    return engine->prefill_cached(ids, sampled ? logits.data() : nullptr,
+                                                  &cached_toks, &pref_ms, nullptr, nullptr, check_cancel);
+                });
                 if (client_gone || next_tok < 0) {
                     std::fprintf(stderr, "[REQ] stream client disconnected during prefill (prompt=%zu, cached=%u)\n",
                                  ids.size(), cached_toks);
@@ -381,19 +544,26 @@ int main(int argc, char** argv) try {
                     if (sink.is_writable && !sink.is_writable()) { client_gone = true; break; }
                     if (!sampled && !opt.mtp_pack.empty()) {
                         const bool room = max_tokens - comp_toks >= 2 && opt.max_ctx - pos >= 3;
-                        const auto decoded = engine->decode_greedy(next_tok, pos++, room);
+                        const auto decoded = lease.run([&] {
+                            const auto before = engine->draft_attempted();
+                            const auto result = engine->decode_greedy(next_tok, pos++, room);
+                            proposed += engine->draft_attempted() - before;
+                            accepted += result.accepted >= 0;
+                            return result;
+                        });
                         next_tok = decoded.next;
                         if (decoded.accepted >= 0) {
                             ++pos;
                             if (!emit_token(decoded.accepted)) break;
                         }
                     } else {
-                        next_tok = engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr);
+                        next_tok = lease.run([&] { return engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr); });
                         if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
                     }
                 }
-                engine->checkpoint_current();
-                log_drafts(before_proposed, before_accepted);
+                lease.run([&] { engine->checkpoint_current(); });
+                lease.retain();
+                log_drafts(proposed, accepted);
                 const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
                 const uint32_t new_prompt = uint32_t(ids.size()) - cached_toks;
                 std::fprintf(stderr, "[REQ] stream prompt=%zu (cached=%u, new=%u) prefill=%.1f ms (%.1f tok/s) | decode=%d tok in %.1f ms (%.1f tok/s)%s\n",
@@ -424,8 +594,8 @@ int main(int argc, char** argv) try {
         }
     });
 
-    std::fprintf(stderr, "[SERVER] GaudiInfer-FlashNext listening on http://%s:%d (model=%s, 2-card PP + PCIe P2P)\n",
-                 host.c_str(), port, served_name.c_str());
+    std::fprintf(stderr, "[SERVER] GaudiInfer-FlashNext listening on http://%s:%d (model=%s, 2-card PP + PCIe P2P) slots=%u kv_pool_tokens=%u kv_offload=%.1f GiB\n",
+                 host.c_str(), port, served_name.c_str(), opt.slots, kv_pool_tokens, double(opt.host_cache_bytes) / (1ull << 30));
     svr.listen(host, port);
     return 0;
 } catch (const std::exception& e) {

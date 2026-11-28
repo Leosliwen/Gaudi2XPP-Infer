@@ -19,7 +19,16 @@ public:
                     float* logits_out = nullptr);
     const DeviceBuffer& output_residual() const;
     uint32_t size() const;
+    uint32_t capacity() const;
     void rewind(uint32_t rows);
+    struct Session {
+        DeviceBuffer key, value, residual;
+        uint32_t rows = 0, capacity = 0;
+    };
+    void swap_session(Session& session);
+    void allocate_session(uint32_t capacity);
+    uint64_t prefix_bytes(uint32_t rows) const;
+    void transfer_prefix(HostBuffer& host, uint64_t offset, uint32_t rows, bool restore);
 
 private:
     struct Impl;

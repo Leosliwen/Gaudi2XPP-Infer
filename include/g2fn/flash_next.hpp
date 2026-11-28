@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <span>
 #include <string>
@@ -91,7 +92,21 @@ public:
     static constexpr int kNumMegaModes = 3 + kNumBlkBuckets;  // 0..2 dense (128/512/2052), 3..9 sparse (4K..256K)
 
     FlashNextStage(const Device& dev, const Stream& stream, const WeightPack& weights,
-                   HostPleTable* ple_host, uint32_t max_ctx);
+                   HostPleTable* ple_host, uint32_t max_ctx, bool dynamic = false);
+
+    struct Session {
+        std::vector<DeviceBuffer> k, v, index, compressed, conv, conv_alt, ssm, ssm_alt;
+        std::vector<int> conv_side, ssm_side;
+        DeviceBuffer ple[2];
+        int ple_side = 0;
+        std::vector<int32_t> ple_ctx;
+    };
+    void swap_session(Session& session);
+    void allocate_session(uint32_t capacity);
+    uint64_t prefix_bytes(uint32_t pos) const;
+    void transfer_prefix(HostBuffer& host, uint32_t pos, uint32_t checkpoint, bool restore);
+    const std::vector<int32_t>& checkpoint_ple(uint32_t slot) const { return cp_ple_ctx_.at(slot); }
+    void checkpoint_ple(uint32_t slot, std::vector<int32_t> ctx) { cp_ple_ctx_.at(slot) = std::move(ctx); }
 
     void reset_state();
     void warmup_recipes();
@@ -117,6 +132,7 @@ private:
     uint32_t max_blk_rows_ = 1024;
     uint32_t kv_rows_ = 4096;
     uint64_t rope_rows_ = 0;
+    bool dynamic_ = false;
 
     // Ping-pong hyper hidden state [kPrefillChunk, 10240] BF16
     DeviceBuffer hyper_buf_[2];
@@ -244,13 +260,14 @@ private:
     std::unique_ptr<Recipe> qsa_dec_sparse_r_[kNumBlkBuckets];  // S=1 fused 100% HPU sparse decode (4K..256K)
     std::unique_ptr<Recipe> qsa_sparse_sdpa_r_[kNumPrefillChunks][4];  // S>=64 zero-gather SDPA (4K..32K)
     std::unique_ptr<Recipe> qsa_idx_topk_r_[kNumPrefillChunks][kNumBlkBuckets];  // S>=64 >32K block top-512
-    std::unique_ptr<Recipe> qsa_gather_sparse_attn_r16_;     // S>=64 >32K fused gather + sparse attn (R=16)
+    std::array<std::unique_ptr<Recipe>, kNumBlkBuckets> qsa_gather_sparse_attn_r16_;
     std::unique_ptr<Recipe> qsa_post_moe_1_r_;               // S=1 fused QSA post + TPC FP8 MoE
     std::unique_ptr<Recipe> qsa_dec_full_r_[kNumMegaModes];  // V8.3: 1-recipe fused QSA decode (qkv+cache+attn+post+MoE!)
     struct QsaDecFullCache {
         bool ready = false;
         size_t hyper_in = size_t(-1), hyper_out = size_t(-1);
         size_t cur_pos = size_t(-1), qsa_mask = size_t(-1);
+        size_t key, value, index, compressed;
         std::vector<std::vector<uint64_t>> addrs;  // [qslot][tensor_idx]
     };
     QsaDecFullCache qsa_dec_full_cache_[kNumMegaModes];
@@ -276,7 +293,7 @@ private:
     Recipe& get_qsa_dec_sparse_r(int blk_bidx);
     Recipe& get_qsa_sparse_sdpa_r(int s_idx, int blk_bidx);
     Recipe& get_qsa_idx_topk_r(int s_idx, int blk_bidx);
-    Recipe& get_qsa_gather_sparse_attn_r16();
+    Recipe& get_qsa_gather_sparse_attn_r16(int blk_bidx);
     Recipe& get_qsa_post_moe_1_r();
     Recipe& get_qsa_decode_full_r(int mode_idx);
     void ensure_qsa_dec_full_cache(int mode_idx);
@@ -317,15 +334,27 @@ public:
         std::string pci1 = "0000:03:00.0";
         uint32_t max_ctx = 8192;
         bool populate_ple = false;
+        bool ple_local_copy = false;
         bool verify_p2p = false;
         bool overlap_prefill = true;
         std::string mtp_pack;
+        uint32_t slots = 1;
+        uint64_t host_cache_bytes = 0;
+        uint32_t host_cache_min_tokens = 1024;
     };
 
     static std::unique_ptr<DualCardFlashNext> launch(const Options& opt);
     ~DualCardFlashNext();
 
     void reset();
+    static uint32_t session_capacity(uint32_t tokens);
+    void select_session(uint32_t slot);
+    void configure_session(uint32_t capacity);
+    uint32_t session_match(uint32_t slot, std::span<const int32_t> ids) const;
+    void offload_session();
+    void discard_session();
+    uint64_t host_cache_size() const { return host_cache_used_; }
+    uint64_t host_cache_hits() const { return host_cache_hits_; }
 
     int32_t prefill(std::span<const int32_t> prompt_ids, float* last_logits_out = nullptr,
                     double* out_total_ms = nullptr, double* out_p2p_ms = nullptr,
@@ -384,6 +413,29 @@ private:
     };
     std::vector<CpEntry> checkpoints_;
     uint32_t next_cp_slot_ = 0;
+    struct Session {
+        FlashNextStage::Session device;
+        std::vector<int32_t> tokens;
+        std::vector<CpEntry> checkpoints;
+        uint32_t next_checkpoint = 0;
+        uint32_t capacity = 0;
+        uint32_t prompt_pos = 0;
+        int32_t draft_token = -1;
+        int32_t draft_seed = -1;
+    };
+    struct HostPrefix {
+        uint32_t id = 0;
+        std::vector<int32_t> tokens, ple;
+        HostBuffer data;
+        uint64_t bytes = 0;
+    };
+    std::vector<Session> sessions_;
+    uint32_t selected_ = 0, session_rows_ = 0;
+    uint32_t prompt_pos_ = 0;
+    FlashNextConfig stage1_config_;
+    uint32_t host_cache_min_tokens_ = 1024, next_host_id_ = 0;
+    uint64_t host_cache_limit_ = 0, host_cache_used_ = 0, host_cache_hits_ = 0;
+    std::list<HostPrefix> host_cache_;
 };
 
 }  // namespace g2e
