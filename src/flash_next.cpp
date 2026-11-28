@@ -3922,7 +3922,7 @@ void FlashNextStage::forward_stage0(std::span<const int32_t> input_ids, uint32_t
 
 int32_t FlashNextStage::forward_stage1(const DeviceBuffer& p2p_rx_buf, uint64_t rx_off, uint32_t S, uint32_t pos,
                                        bool compute_head, float* logits_out,
-                                       uint32_t valid_len, int32_t save_cp_slot, int32_t* first_token) {
+                                       uint32_t valid_len, int32_t save_cp_slot) {
     if (valid_len == 0) valid_len = S;
     cur_hyper_ = 0;
 
@@ -4010,14 +4010,6 @@ run_head_label:
         hb.push_back(w_.bind("hc_mixer.down", "hc_mixer.down"));
         hb.push_back(w_.bind("hc_mixer.up", "hc_mixer.up"));
         hb.push_back(w_.bind("lm_head", "lm_head"));
-    }
-    if (first_token) {
-        hb.front().offset = 0;
-        get_stage1_head_r().enqueue(stream_, hb);
-        stream_.download(argmax_dev_, 0, host_argmax_, 0, sizeof(int32_t));
-        stream_.synchronize();
-        *first_token = *host_argmax_.as<int32_t>();
-        hb.front().offset = last_off;
     }
     get_stage1_head_r().enqueue(stream_, hb);
     stream_.download(argmax_dev_, 0, host_argmax_, 0, sizeof(int32_t));
@@ -4121,20 +4113,12 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                     throw std::invalid_argument("Invalid PP stage-1 request");
                 }
                 const auto start = steady_ns();
-                if (request.verify_draft && (!mtp || vlen != 2 || request.need_logits ||
-                    !request.compute_head || request.seq_len != FlashNextStage::kMidChunk64 ||
-                    (request.pos & 3u) != 0 || request.seq_len > opt.max_ctx - request.pos)) {
-                    throw std::invalid_argument("Invalid MTP verification request");
-                }
                 float* logits = request.need_logits ? p2p->mailbox()->logits : nullptr;
-                int32_t first_token = -1;
                 const int32_t token = stage1.forward_stage1(p2p->rank1_rx_buffer(), p2p->rank1_rx_offset(),
                                                             request.seq_len, request.pos, request.compute_head,
-                                                            logits, vlen, request.save_cp_slot,
-                                                            request.verify_draft ? &first_token : nullptr);
+                                                            logits, vlen, request.save_cp_slot);
                 P2PResult result{token, start, 0};
-                result.draft_accepted = request.verify_draft && first_token == p2p->mailbox()->mtp_tokens[1];
-                if (mtp && (!request.verify_draft || result.draft_accepted)) {
+                if (mtp) {
                     const auto& hidden = stage1.output_hyper();
                     for (uint32_t i = 0; i < vlen; ++i) {
                         if (request.pos + i > 0) {
@@ -4143,8 +4127,8 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                         stream1.copy(hidden, uint64_t(i) * step_bytes, previous_residual, 0, step_bytes);
                     }
                     const uint32_t pos_after = request.pos + vlen;
-                    if (request.compute_head && !request.need_logits && (pos_after & 3u) == 0 &&
-                        FlashNextStage::kMidChunk64 <= opt.max_ctx - pos_after) {
+                    if (request.compute_head && !request.need_logits && !request.defer_draft &&
+                        opt.max_ctx - pos_after >= 2) {
                         const auto restore = mtp->size();
                         result.draft_token = mtp->predict(previous_residual, 0, token);
                         mtp->rewind(restore);
@@ -4409,34 +4393,50 @@ int32_t DualCardFlashNext::decode_step(int32_t token_id, uint32_t pos, float* lo
 }
 
 DualCardFlashNext::GreedyStep DualCardFlashNext::decode_greedy(int32_t token_id, uint32_t pos, bool allow_draft) {
-    constexpr uint32_t padded = FlashNextStage::kMidChunk64;
     if (!mtp_enabled_ || !allow_draft || token_id != draft_seed_ || draft_token_ < 0 ||
         uint32_t(draft_token_) >= vocab_size() || pos != active_tokens_.size() ||
-        (pos & 3u) != 0 || pos >= max_context() || padded > max_context() - pos) {
+        pos >= max_context() || max_context() - pos < 2) {
         return {-1, decode_step(token_id, pos)};
     }
-    const int32_t ids[] = {token_id, draft_token_};
-    const uint32_t slot = FlashNextStage::kMaxCheckpoints - 1;
-    stage0_->save_checkpoint(slot, pos);
-    p2p_->rank0_save_cp(slot, pos);
-    stage0_->forward_stage0(ids, pos, padded);
-    const uint64_t bytes = uint64_t(padded) * config().hc_hidden() * sizeof(uint16_t);
+    const int32_t candidate = draft_token_;
+    const auto seed_ids = std::span<const int32_t>(&token_id, 1);
+    const auto next_ids = std::span<const int32_t>(&candidate, 1);
+    const uint64_t bytes = uint64_t(config().hc_hidden()) * sizeof(uint16_t);
+    stage0_->forward_stage0(seed_ids, pos);
     p2p_->rank0_submit(*stream0_, stage0_->output_hyper().address(), {
-        .cmd = P2PCmd::STEP, .pos = pos, .seq_len = padded, .valid_len = 2, .bytes = bytes,
-        .compute_head = true, .verify_draft = true,
-    }, ids);
-    const auto verified = p2p_->rank0_collect();
+        .cmd = P2PCmd::STEP, .pos = pos, .seq_len = 1, .bytes = bytes,
+        .compute_head = true, .defer_draft = true,
+    }, seed_ids);
+
+    // Keep the target's single-row math. Only rank 0 runs the guessed row
+    // before rank 1 scores the seed. A rejected row never reaches rank 1.
+    const auto start = steady_ns();
+    const uint32_t slot = FlashNextStage::kMaxCheckpoints - 1;
+    stage0_->save_checkpoint(slot, pos + 1);
+    stage0_->forward_stage0(next_ids, pos + 1);
+    stream0_->synchronize();
+    const auto end = steady_ns();
+    const auto seed = p2p_->rank0_collect();
+    draft_overlap_ns_ += std::max<int64_t>(0, std::min(end, seed.finished_ns) -
+                                             std::max(start, seed.started_ns));
+    active_tokens_.push_back(token_id);
     ++draft_attempted_;
-    if (verified.draft_accepted) {
-        ++draft_accepted_;
-        active_tokens_.insert(active_tokens_.end(), std::begin(ids), std::end(ids));
-        draft_token_ = verified.draft_token;
-        draft_seed_ = verified.token;
-        return {ids[1], verified.token};
+    if (seed.token != candidate) {
+        stage0_->restore_checkpoint(slot);
+        draft_token_ = -1;
+        draft_seed_ = -1;
+        return {-1, seed.token};
     }
-    stage0_->restore_checkpoint(slot);
-    p2p_->rank0_restore_cp(slot);
-    return {-1, decode_step(token_id, pos)};
+
+    p2p_->rank0_submit(*stream0_, stage0_->output_hyper().address(), {
+        .cmd = P2PCmd::STEP, .pos = pos + 1, .seq_len = 1, .bytes = bytes, .compute_head = true,
+    }, next_ids);
+    const auto confirmed = p2p_->rank0_collect();
+    active_tokens_.push_back(candidate);
+    ++draft_accepted_;
+    draft_token_ = confirmed.draft_token;
+    draft_seed_ = confirmed.token;
+    return {candidate, confirmed.token};
 }
 
 }  // namespace g2e

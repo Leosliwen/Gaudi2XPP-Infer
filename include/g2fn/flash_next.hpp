@@ -101,7 +101,7 @@ public:
     void forward_stage0(std::span<const int32_t> input_ids, uint32_t pos, uint32_t padded_S = 0);
     int32_t forward_stage1(const DeviceBuffer& p2p_rx_buf, uint64_t rx_off, uint32_t seq_len, uint32_t pos,
                            bool compute_head, float* logits_out = nullptr,
-                           uint32_t valid_len = 0, int32_t save_cp_slot = -1, int32_t* first_token = nullptr);
+                           uint32_t valid_len = 0, int32_t save_cp_slot = -1);
 
     const DeviceBuffer& output_hyper() const { return hyper_buf_[cur_hyper_]; }
     const FlashNextConfig& config() const { return cfg_; }
@@ -346,6 +346,7 @@ public:
     GreedyStep decode_greedy(int32_t token_id, uint32_t pos, bool allow_draft);
     uint64_t draft_attempted() const { return draft_attempted_; }
     uint64_t draft_accepted() const { return draft_accepted_; }
+    double draft_overlap_ms() const { return double(draft_overlap_ns_) / 1e6; }
 
     int32_t decode_step(int32_t token_id, uint32_t pos, float* logits_out = nullptr,
                         double* out_stage0_ms = nullptr, double* out_p2p_ms = nullptr, double* out_stage1_ms = nullptr);
@@ -368,6 +369,7 @@ private:
     int32_t draft_seed_ = -1;
     uint64_t draft_attempted_ = 0;
     uint64_t draft_accepted_ = 0;
+    int64_t draft_overlap_ns_ = 0;
     std::unique_ptr<Device> dev0_;
     std::unique_ptr<Stream> stream0_;
     std::unique_ptr<WeightPack> pack0_;

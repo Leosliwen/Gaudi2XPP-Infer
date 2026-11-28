@@ -31,7 +31,7 @@ struct P2PRequest {
     bool compute_head = false;
     bool need_logits = false;
     int32_t save_cp_slot = -1;  // If >= 0 on STEP, save checkpoint at (pos + seq_len) into this slot
-    bool verify_draft = false;
+    bool defer_draft = false;
 };
 
 struct P2PResult {
@@ -39,7 +39,6 @@ struct P2PResult {
     int64_t started_ns = 0;
     int64_t finished_ns = 0;
     int32_t draft_token = -1;
-    bool draft_accepted = false;
 
     double stage_ms() const { return double(finished_ns - started_ns) / 1e6; }
 };

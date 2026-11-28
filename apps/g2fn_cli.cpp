@@ -199,9 +199,9 @@ int main(int argc, char** argv) try {
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
     const int dec_steps = generated - 1;
     if (!opt.mtp_pack.empty()) {
-        std::fprintf(stderr, "[MTP] Accepted %llu/%llu proposed tokens\n",
+        std::fprintf(stderr, "[MTP] Accepted %llu/%llu proposed tokens, stage overlap=%.2f ms\n",
                      static_cast<unsigned long long>(engine->draft_accepted()),
-                     static_cast<unsigned long long>(engine->draft_attempted()));
+                     static_cast<unsigned long long>(engine->draft_attempted()), engine->draft_overlap_ms());
     }
     const int dec_divisor = std::max(1, dec_steps);
     std::fprintf(stderr,

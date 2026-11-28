@@ -219,7 +219,7 @@ double P2PChannel::rank0_submit(const Stream& stream, uint64_t local_src_va, con
     stream.p2p_push(local_src_va, remote_rx_va_, request.bytes);
     stream.synchronize();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    if (mtp_tokens.size() > std::size(mb_->mtp_tokens)) throw std::out_of_range("PPP MTP token metadata overflow");
+    if (mtp_tokens.size() > std::size(mb_->mtp_tokens)) throw std::out_of_range("PP MTP token metadata overflow");
     if (!mtp_tokens.empty()) std::memcpy(mb_->mtp_tokens, mtp_tokens.data(), mtp_tokens.size_bytes());
     post(request);
     return ms;
