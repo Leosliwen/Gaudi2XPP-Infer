@@ -207,7 +207,8 @@ void P2PChannel::post(const P2PRequest& request) {
     pending_seq_ = mb_->req_seq.fetch_add(1, std::memory_order_release) + 1;
 }
 
-double P2PChannel::rank0_submit(const Stream& stream, uint64_t local_src_va, const P2PRequest& request) {
+double P2PChannel::rank0_submit(const Stream& stream, uint64_t local_src_va, const P2PRequest& request,
+                              std::span<const int32_t> mtp_tokens) {
     if (pending_seq_) throw std::logic_error("P2P peer buffer still in use");
     if (request.bytes == 0 || request.bytes > p2p_bytes_) {
         throw std::out_of_range("P2P transfer size exceeds peer buffer bounds");
@@ -218,6 +219,8 @@ double P2PChannel::rank0_submit(const Stream& stream, uint64_t local_src_va, con
     stream.p2p_push(local_src_va, remote_rx_va_, request.bytes);
     stream.synchronize();
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (mtp_tokens.size() > std::size(mb_->mtp_tokens)) throw std::out_of_range("PPP MTP token metadata overflow");
+    if (!mtp_tokens.empty()) std::memcpy(mb_->mtp_tokens, mtp_tokens.data(), mtp_tokens.size_bytes());
     post(request);
     return ms;
 }

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace g2e {
@@ -30,12 +31,15 @@ struct P2PRequest {
     bool compute_head = false;
     bool need_logits = false;
     int32_t save_cp_slot = -1;  // If >= 0 on STEP, save checkpoint at (pos + seq_len) into this slot
+    bool verify_draft = false;
 };
 
 struct P2PResult {
     int32_t token = 0;
     int64_t started_ns = 0;
     int64_t finished_ns = 0;
+    int32_t draft_token = -1;
+    bool draft_accepted = false;
 
     double stage_ms() const { return double(finished_ns - started_ns) / 1e6; }
 };
@@ -50,6 +54,7 @@ struct alignas(64) P2PMailbox {
     P2PRequest request;
     P2PResult result;
     char error_msg[256] = {};
+    int32_t mtp_tokens[4096];
 
     // Full F32 logits for the last token when need_logits=1 (~1 MiB, written only when sampling/verifying)
     float logits[kMaxVocabLogits];
@@ -74,7 +79,8 @@ public:
     uint64_t rank0_remote_va() const { return remote_rx_va_; }
 
     // Push activations via P2P DMA on `stream`, sync once, and signal Rank 1.
-    double rank0_submit(const Stream& stream, uint64_t local_src_va, const P2PRequest& request);
+    double rank0_submit(const Stream& stream, uint64_t local_src_va, const P2PRequest& request,
+                        std::span<const int32_t> mtp_tokens = {});
     P2PResult rank0_collect();
     void rank0_reset();
     void rank0_save_cp(uint32_t slot, uint32_t pos);

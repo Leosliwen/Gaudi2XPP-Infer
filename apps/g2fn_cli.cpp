@@ -57,7 +57,7 @@ void usage(const char* prog) {
         "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192]\n"
         "          [--prompt TEXT] [--max-tokens 128] [--temperature 0.0] [--top-p 0.95] [--top-k 20]\n"
         "          [--populate-ple] [--dump-logits PATH] [--raw-prompt]\n"
-        "          [--verify-p2p] [--serial-prefill]\n", prog);
+        "          [--verify-p2p] [--serial-prefill] [--mtp PATH]\n", prog);
 }
 
 }  // namespace
@@ -94,6 +94,7 @@ int main(int argc, char** argv) try {
         else if (a == "--populate-ple") opt.populate_ple = true;
         else if (a == "--verify-p2p") opt.verify_p2p = true;
         else if (a == "--serial-prefill") opt.overlap_prefill = false;
+        else if (a == "--mtp") opt.mtp_pack = need();
         else if (a == "--raw-prompt") raw_prompt = true;
         else if (a == "--dump-logits") dump_logits = need();
         else { usage(argv[0]); return 2; }
@@ -102,6 +103,9 @@ int main(int argc, char** argv) try {
     if (model_dir.empty() || opt.stage0_pack.empty() || opt.stage1_pack.empty()) {
         usage(argv[0]);
         return 2;
+    }
+    if (!opt.mtp_pack.empty() && (temperature > 1e-6f || !dump_logits.empty())) {
+        throw std::invalid_argument("--mtp currently requires greedy decoding without --dump-logits");
     }
 
     g2e::Tokenizer tok(model_dir + "/tokenizer.json");
@@ -162,10 +166,22 @@ int main(int argc, char** argv) try {
     int generated = 1;
     const auto t_dec0 = std::chrono::steady_clock::now();
 
-    for (int step = 1; step < max_tokens; ++step) {
+    while (generated < max_tokens) {
         if (next_tok == eos0 || next_tok == eos1) break;
         double s0 = 0, p2p = 0, s1 = 0;
-        next_tok = engine->decode_step(next_tok, pos++, (temperature > 1e-6f) ? logits.data() : nullptr, &s0, &p2p, &s1);
+        if (!opt.mtp_pack.empty()) {
+            const auto decoded = engine->decode_greedy(next_tok, pos++, max_tokens - generated >= 2);
+            next_tok = decoded.next;
+            if (decoded.accepted >= 0) {
+                ++pos;
+                ++generated;
+                if (decoded.accepted == eos0 || decoded.accepted == eos1) break;
+                const auto accepted = detok.push(decoded.accepted);
+                std::fwrite(accepted.data(), 1, accepted.size(), stdout);
+            }
+        } else {
+            next_tok = engine->decode_step(next_tok, pos++, (temperature > 1e-6f) ? logits.data() : nullptr, &s0, &p2p, &s1);
+        }
         if (temperature > 1e-6f) {
             next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
         }
@@ -182,6 +198,11 @@ int main(int argc, char** argv) try {
 
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
     const int dec_steps = generated - 1;
+    if (!opt.mtp_pack.empty()) {
+        std::fprintf(stderr, "[MTP] Accepted %llu/%llu proposed tokens\n",
+                     static_cast<unsigned long long>(engine->draft_accepted()),
+                     static_cast<unsigned long long>(engine->draft_attempted()));
+    }
     const int dec_divisor = std::max(1, dec_steps);
     std::fprintf(stderr,
         "[PERF] Prefill: %zu tok in %.1f ms (%.1f tok/s, P2P=%.2f ms, stage overlap=%.2f ms)\n"

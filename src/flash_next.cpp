@@ -3922,7 +3922,7 @@ void FlashNextStage::forward_stage0(std::span<const int32_t> input_ids, uint32_t
 
 int32_t FlashNextStage::forward_stage1(const DeviceBuffer& p2p_rx_buf, uint64_t rx_off, uint32_t S, uint32_t pos,
                                        bool compute_head, float* logits_out,
-                                       uint32_t valid_len, int32_t save_cp_slot) {
+                                       uint32_t valid_len, int32_t save_cp_slot, int32_t* first_token) {
     if (valid_len == 0) valid_len = S;
     cur_hyper_ = 0;
 
@@ -4011,6 +4011,14 @@ run_head_label:
         hb.push_back(w_.bind("hc_mixer.up", "hc_mixer.up"));
         hb.push_back(w_.bind("lm_head", "lm_head"));
     }
+    if (first_token) {
+        hb.front().offset = 0;
+        get_stage1_head_r().enqueue(stream_, hb);
+        stream_.download(argmax_dev_, 0, host_argmax_, 0, sizeof(int32_t));
+        stream_.synchronize();
+        *first_token = *host_argmax_.as<int32_t>();
+        hb.front().offset = last_off;
+    }
     get_stage1_head_r().enqueue(stream_, hb);
     stream_.download(argmax_dev_, 0, host_argmax_, 0, sizeof(int32_t));
     if (logits_out) {
@@ -4066,6 +4074,15 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                          opt.pci1.c_str(), st.gib, st.seconds, st.gib_per_s());
 
             FlashNextStage stage1(dev1, stream1, *pack1, nullptr, opt.max_ctx);
+            std::unique_ptr<WeightPack> draft_pack;
+            std::unique_ptr<MtpDraft> mtp;
+            DeviceBuffer previous_residual;
+            if (!opt.mtp_pack.empty()) {
+                draft_pack = std::make_unique<WeightPack>(opt.mtp_pack);
+                draft_pack->upload(dev1, stream1);
+                mtp = std::make_unique<MtpDraft>(dev1, stream1, *draft_pack, *pack1, opt.max_ctx);
+                previous_residual = DeviceBuffer(dev1, step_bytes);
+            }
             stage1.warmup_recipes();
             p2p->init_device_channel(dev1);
 
@@ -4077,6 +4094,7 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                 }
                 if (request.cmd == P2PCmd::RESET_KV) {
                     stage1.reset_state();
+                    if (mtp) mtp->rewind(0);
                     p2p->rank1_signal_done();
                     continue;
                 }
@@ -4103,11 +4121,38 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                     throw std::invalid_argument("Invalid PP stage-1 request");
                 }
                 const auto start = steady_ns();
+                if (request.verify_draft && (!mtp || vlen != 2 || request.need_logits ||
+                    !request.compute_head || request.seq_len != FlashNextStage::kMidChunk64 ||
+                    (request.pos & 3u) != 0 || request.seq_len > opt.max_ctx - request.pos)) {
+                    throw std::invalid_argument("Invalid MTP verification request");
+                }
                 float* logits = request.need_logits ? p2p->mailbox()->logits : nullptr;
+                int32_t first_token = -1;
                 const int32_t token = stage1.forward_stage1(p2p->rank1_rx_buffer(), p2p->rank1_rx_offset(),
                                                             request.seq_len, request.pos, request.compute_head,
-                                                            logits, vlen, request.save_cp_slot);
-                p2p->rank1_signal_done({token, start, steady_ns()});
+                                                            logits, vlen, request.save_cp_slot,
+                                                            request.verify_draft ? &first_token : nullptr);
+                P2PResult result{token, start, 0};
+                result.draft_accepted = request.verify_draft && first_token == p2p->mailbox()->mtp_tokens[1];
+                if (mtp && (!request.verify_draft || result.draft_accepted)) {
+                    const auto& hidden = stage1.output_hyper();
+                    for (uint32_t i = 0; i < vlen; ++i) {
+                        if (request.pos + i > 0) {
+                            mtp->observe(previous_residual, 0, p2p->mailbox()->mtp_tokens[i]);
+                        }
+                        stream1.copy(hidden, uint64_t(i) * step_bytes, previous_residual, 0, step_bytes);
+                    }
+                    const uint32_t pos_after = request.pos + vlen;
+                    if (request.compute_head && !request.need_logits && (pos_after & 3u) == 0 &&
+                        FlashNextStage::kMidChunk64 <= opt.max_ctx - pos_after) {
+                        const auto restore = mtp->size();
+                        result.draft_token = mtp->predict(previous_residual, 0, token);
+                        mtp->rewind(restore);
+                    }
+                    stream1.synchronize();
+                }
+                result.finished_ns = steady_ns();
+                p2p->rank1_signal_done(result);
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[Rank1 FATAL] %s\n", e.what());
@@ -4119,6 +4164,7 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
 
     auto engine = std::unique_ptr<DualCardFlashNext>(new DualCardFlashNext());
     engine->overlap_prefill_ = opt.overlap_prefill;
+    engine->mtp_enabled_ = !opt.mtp_pack.empty();
     engine->p2p_ = std::move(p2p);
     engine->dev0_ = std::make_unique<Device>(opt.pci0);
     engine->stream0_ = std::make_unique<Stream>(*engine->dev0_);
@@ -4161,6 +4207,8 @@ void DualCardFlashNext::reset() {
     active_tokens_.clear();
     checkpoints_.clear();
     next_cp_slot_ = 0;
+    draft_token_ = -1;
+    draft_seed_ = -1;
 }
 
 uint32_t DualCardFlashNext::alloc_cp_slot(uint32_t pos) {
@@ -4168,7 +4216,7 @@ uint32_t DualCardFlashNext::alloc_cp_slot(uint32_t pos) {
     for (const auto& e : checkpoints_) {
         if (e.pos == pos) return e.slot;
     }
-    const uint32_t slot = next_cp_slot_ % FlashNextStage::kMaxCheckpoints;
+    const uint32_t slot = next_cp_slot_ % (FlashNextStage::kMaxCheckpoints - uint32_t(mtp_enabled_));
     next_cp_slot_++;
     // Remove any previous entry pointing to this slot
     checkpoints_.erase(std::remove_if(checkpoints_.begin(), checkpoints_.end(),
@@ -4238,12 +4286,14 @@ int32_t DualCardFlashNext::prefill_range(std::span<const int32_t> prompt_ids, ui
             .cmd = P2PCmd::STEP, .pos = pos, .seq_len = pad_S, .valid_len = count, .bytes = bytes,
             .compute_head = final, .need_logits = final && last_logits_out != nullptr,
             .save_cp_slot = cp_slot,
-        });
+        }, mtp_enabled_ ? prompt_ids.subspan(pos, count) : std::span<const int32_t>{});
         pending = true;
         pos = end_pos;
     }
 
     const auto final_res = p2p_->rank0_collect();
+    draft_token_ = final_res.draft_token;
+    draft_seed_ = final_res.token;
     if (last_logits_out) {
         std::memcpy(last_logits_out, p2p_->mailbox()->logits, uint64_t(vocab_size()) * sizeof(float));
     }
@@ -4282,6 +4332,11 @@ int32_t DualCardFlashNext::prefill_cached(std::span<const int32_t> prompt_ids, f
         throw std::invalid_argument("Prompt token ID outside model vocabulary");
     }
 
+    if (mtp_enabled_) {
+        reset();
+        if (out_cached_tokens) *out_cached_tokens = 0;
+        return prefill_range(prompt_ids, 0, last_logits_out, out_total_ms, out_p2p_ms, out_overlap_ms, should_cancel);
+    }
     uint32_t lcp = 0;
     const uint32_t max_lcp = uint32_t(std::min(active_tokens_.size(), prompt_ids.size()));
     while (lcp < max_lcp && active_tokens_[lcp] == prompt_ids[lcp]) ++lcp;
@@ -4335,12 +4390,14 @@ int32_t DualCardFlashNext::decode_step(int32_t token_id, uint32_t pos, float* lo
         .cmd = P2PCmd::STEP, .pos = pos, .seq_len = 1, .bytes = bytes,
         .compute_head = true, .need_logits = logits_out != nullptr,
         .save_cp_slot = -1,
-    });
+    }, mtp_enabled_ ? std::span<const int32_t>(&token_id, 1) : std::span<const int32_t>{});
     const auto t1 = std::chrono::steady_clock::now();
     if (out_stage0_ms) *out_stage0_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (out_p2p_ms) *out_p2p_ms = s0_plus_p2p_ms;
 
     const auto result = p2p_->rank0_collect();
+    draft_token_ = result.draft_token;
+    draft_seed_ = result.token;
     if (out_stage1_ms) *out_stage1_ms = result.stage_ms();
     if (logits_out) {
         std::memcpy(logits_out, p2p_->mailbox()->logits, uint64_t(vocab_size()) * sizeof(float));
@@ -4349,6 +4406,37 @@ int32_t DualCardFlashNext::decode_step(int32_t token_id, uint32_t pos, float* lo
         active_tokens_.push_back(token_id);
     }
     return result.token;
+}
+
+DualCardFlashNext::GreedyStep DualCardFlashNext::decode_greedy(int32_t token_id, uint32_t pos, bool allow_draft) {
+    constexpr uint32_t padded = FlashNextStage::kMidChunk64;
+    if (!mtp_enabled_ || !allow_draft || token_id != draft_seed_ || draft_token_ < 0 ||
+        uint32_t(draft_token_) >= vocab_size() || pos != active_tokens_.size() ||
+        (pos & 3u) != 0 || pos >= max_context() || padded > max_context() - pos) {
+        return {-1, decode_step(token_id, pos)};
+    }
+    const int32_t ids[] = {token_id, draft_token_};
+    const uint32_t slot = FlashNextStage::kMaxCheckpoints - 1;
+    stage0_->save_checkpoint(slot, pos);
+    p2p_->rank0_save_cp(slot, pos);
+    stage0_->forward_stage0(ids, pos, padded);
+    const uint64_t bytes = uint64_t(padded) * config().hc_hidden() * sizeof(uint16_t);
+    p2p_->rank0_submit(*stream0_, stage0_->output_hyper().address(), {
+        .cmd = P2PCmd::STEP, .pos = pos, .seq_len = padded, .valid_len = 2, .bytes = bytes,
+        .compute_head = true, .verify_draft = true,
+    }, ids);
+    const auto verified = p2p_->rank0_collect();
+    ++draft_attempted_;
+    if (verified.draft_accepted) {
+        ++draft_accepted_;
+        active_tokens_.insert(active_tokens_.end(), std::begin(ids), std::end(ids));
+        draft_token_ = verified.draft_token;
+        draft_seed_ = verified.token;
+        return {ids[1], verified.token};
+    }
+    stage0_->restore_checkpoint(slot);
+    p2p_->rank0_restore_cp(slot);
+    return {-1, decode_step(token_id, pos)};
 }
 
 }  // namespace g2e
