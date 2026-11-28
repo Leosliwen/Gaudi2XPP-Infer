@@ -163,7 +163,7 @@ int main(int argc, char** argv) try {
         const bool stream = get_bool("stream", false);
         int req_max_tokens = get_int("max_tokens", get_int("max_completion_tokens", 4096));
         if (req_max_tokens <= 0) req_max_tokens = 4096;
-        const float temperature = get_float("temperature", 0.6f);
+        const float temperature = get_float("temperature", opt.mtp_pack.empty() ? 0.6f : 0.0f);
         const float top_p = get_float("top_p", 0.95f);
         const int top_k = get_int("top_k", 20);
         bool enable_thinking = true;

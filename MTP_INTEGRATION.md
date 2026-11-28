@@ -69,4 +69,4 @@ cmake --build build --target g2fn_cli g2fn_server g2fn_mtp_probe -j 8
   --host 127.0.0.1 --port 18128 --max-ctx 4096 --mtp packs/native-mtp/mtp.g2w
 ```
 
-HTTP 使用 `temperature: 0` 时启用候选验证。验证运行只需改变 `--mtp` 是否传入，保持目标权重、上下文上限及提示一致。如需回退，使用 `main` 的 v8s 原服务或按已保存的参数启动原可执行文件。
+HTTP 服务启动时指定 `--mtp` 后，省略 `temperature` 的请求默认采用 `0`，因此客户端可直接使用贪心候选验证。显式传入非零温度则沿用普通采样。未配置 MTP 的服务默认仍为 `0.6`。验收脚本用显式贪心基线对照开启 MTP 后省略温度的请求，保持目标权重、上下文上限及提示一致。如需回退，使用 `main` 的 v8s 原服务或按已保存的参数启动原可执行文件。

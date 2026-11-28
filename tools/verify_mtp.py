@@ -28,16 +28,17 @@ def request(base, body=None, timeout=60):
                            headers={"Content-Type": "application/json"}), timeout=timeout)
 
 
-def completion(base, prompt, length, stream=False):
+def completion(base, prompt, length, stream=False, temperature=0):
     body = {
         "model": "Qwen3.8-Flash-Next-FP8",
         "messages": [{"role": "user", "content": prompt}],
         "chat_template_kwargs": {"enable_thinking": False},
-        "temperature": 0,
         "max_tokens": length,
         "stream": stream,
         "stream_options": {"include_usage": True},
     }
+    if temperature is not None:
+        body["temperature"] = temperature
     with request(base, body) as response:
         if not stream:
             data = json.load(response)
@@ -95,7 +96,9 @@ def run_mode(args, path, mtp):
                 ("sparse", LONG, 16, False),
                 ("sparse_replay", LONG, 16, True),
             ]:
-                results[name] = completion(base, prompt, length, stream)
+                # Take the server's default in the MTP run and compare it to
+                # explicitly greedy decoding without MTP.
+                results[name] = completion(base, prompt, length, stream, None if mtp else 0)
                 print(f"{path.stem} {name}: {results[name]['usage']['prompt_tokens']} prompt tokens", flush=True)
             return results
         finally:
