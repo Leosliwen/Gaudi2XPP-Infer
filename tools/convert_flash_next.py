@@ -8,6 +8,7 @@ Outputs:
     <out_dir>/<prefix>stage0.g2w   (embed_tokens + layers [0, split_layer), including Layer 1 PLE dense weights)
     <out_dir>/<prefix>stage1.g2w   (layers [split_layer, num_layers) + hyper_connection_mixer + lm_head)
     <out_dir>/<prefix>ple_meta.json (zero-copy mmap offsets into ngram_embedding.shard_0..127.weight + hash metadata)
+    <out_dir>/<prefix>mtp.g2w      (optional native draft weights, --stages mtp)
 
 MoE routed experts (512 per layer) are dequantized from block-128 e4m3fn and requantized per output row into Gaudi2
 fp8_143 (max=240.0) with F32 per-row scales, packed contiguously as:
@@ -152,9 +153,8 @@ class IndexedCheckpoint:
 
 def _requant_expert_chunk(args):
     """Worker function to requantize a slice of experts [e0, e1) for one layer."""
-    root, layer_idx, e0, e1, block = args
+    root, pfx, e0, e1, block = args
     ck = IndexedCheckpoint(root)
-    pfx = f"model.language_model.layers.{layer_idx}.mlp.experts."
     cnt = e1 - e0
     # Peek first expert shape
     _, sh_g, _ = ck.get_raw(f"{pfx}{e0}.gate_proj.weight")
@@ -323,9 +323,9 @@ def write_ple_meta(model_dir, out_path, tc):
     print(f"Wrote {out_path}: {num_parts}/{num_parts} PLE shards present, weight_scale={scale}", flush=True)
 
 
-def pack_layer(pw, ck, layer_idx, layer_type, tc, pool, workers):
+def pack_layer(pw, ck, layer_idx, layer_type, tc, pool, workers, source_prefix=None):
     t0 = time.time()
-    p = f"model.language_model.layers.{layer_idx}."
+    p = source_prefix or f"model.language_model.layers.{layer_idx}."
     L = f"L{layer_idx}."
 
     # 1. Optional PLE dense weights (Layer 1)
@@ -389,7 +389,8 @@ def pack_layer(pw, ck, layer_idx, layer_type, tc, pool, workers):
     inter = int(tc["moe_intermediate_size"])
     hidden = int(tc["hidden_size"])
     chunk = max(1, (E + workers - 1) // workers)
-    tasks = [(ck.root, layer_idx, e0, min(E, e0 + chunk), 128) for e0 in range(0, E, chunk)]
+    expert_prefix = p + "mlp.experts."
+    tasks = [(ck.root, expert_prefix, e0, min(E, e0 + chunk), 128) for e0 in range(0, E, chunk)]
 
     gu_w_off = pw.add_streaming_begin(L + "moe.gu.w", "f8", [E, 2 * inter, hidden], E * 2 * inter * hidden)
     pw.advance_to(gu_w_off + E * 2 * inter * hidden)
@@ -410,6 +411,47 @@ def pack_layer(pw, ck, layer_idx, layer_type, tc, pool, workers):
     print(f"  packed layer {layer_idx:2d} ({layer_type:16s}) in {time.time()-t0:.1f}s", flush=True)
 
 
+def pack_mtp(path, ck, tc, pool, workers):
+    mtp = tc.get("mtp", {})
+    if (tc.get("mtp_num_hidden_layers") != 1 or mtp.get("layer_types") != ["full_attention"]
+            or tc.get("mtp_use_dedicated_embeddings") is not False
+            or mtp.get("mtp_use_hidden_state_from_layer") is not None):
+        raise ValueError("expected one Flash-Next MTP attention layer using the target embedding and final residual")
+    hidden = tc["hidden_size"]
+    hyper = hidden * tc["hc_count"]
+    rank = tc["hc_lowrank"]
+    meta = {
+        "format": "g2e-weights-1",
+        "kind": "flash-next-native-mtp",
+        "config": tc,
+    }
+    # A separate draft pack lets rank 1 share its own target LM head. It
+    # also keeps the large target PP packs reusable without reconversion.
+    draft_weights = (
+        ("embed_tokens", "model.language_model.embed_tokens.weight", (tc["vocab_size"], hidden)),
+        ("mtp.norm_embedding", "mtp.pre_fc_norm_embedding.weight", (hidden,)),
+        ("mtp.norm_hidden", "mtp.pre_fc_norm_hidden.weight", (hyper,)),
+        ("mtp.fc_embedding", "mtp.fc_embedding.weight", (hidden, hidden)),
+        ("mtp.fc_hidden", "mtp.fc_hidden.weight", (hidden, hidden)),
+        ("hc_mixer.norm", "mtp.hyper_connection_mixer.hc_norm.weight", (hyper,)),
+        ("hc_mixer.down", "mtp.hyper_connection_mixer.input_mix_weight_down.weight", (rank, hyper)),
+        ("hc_mixer.up", "mtp.hyper_connection_mixer.input_mix_weight_up.weight", (hyper, rank)),
+    )
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path), prefix=".mtp-") as staging:
+        pw = PackWriter(os.path.join(staging, "mtp.g2w"), meta)
+        try:
+            for dst, src, shape in draft_weights:
+                data = ck.get_bf16_u16(src)
+                if data.shape != shape:
+                    raise ValueError(f"{src}: expected {shape}, got {data.shape}")
+                pw.add(dst, "bf16", shape, data.tobytes())
+            pack_layer(pw, ck, 0, "full_attention", tc, pool, workers, source_prefix="mtp.layers.0.")
+            pw.finalize()
+        finally:
+            pw.fh.close()
+        os.replace(pw.out_path, path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
@@ -418,7 +460,7 @@ def main():
     ap.add_argument("--limit-layers", type=int, default=0)
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--prefix", type=str, default="")
-    ap.add_argument("--stages", type=str, default="0,1", help="Comma-separated stages to build (0, 1, ple)")
+    ap.add_argument("--stages", type=str, default="0,1", help="Comma-separated outputs (0, 1, ple, mtp)")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -427,9 +469,10 @@ def main():
     tc = cfg["text_config"]
     total_layers = args.limit_layers if args.limit_layers > 0 else int(tc["num_hidden_layers"])
     split = args.split_layer
-    assert 0 < split < total_layers, f"split_layer {split} must be in (0, {total_layers})"
     layer_types = tc["layer_types"][:total_layers]
     stages = set(args.stages.split(","))
+    if stages & {"0", "1"}:
+        assert 0 < split < total_layers, f"split_layer {split} must be in (0, {total_layers})"
 
     ck = IndexedCheckpoint(args.model_dir)
 
@@ -476,6 +519,9 @@ def main():
             pw1.add("lm_head", "bf16", [tc["vocab_size"], tc["hidden_size"]],
                     ck.get_bf16_u16("lm_head.weight").tobytes())
             pw1.finalize()
+
+        if "mtp" in stages:
+            pack_mtp(os.path.join(args.out_dir, args.prefix + "mtp.g2w"), ck, tc, pool, args.workers)
 
 if __name__ == "__main__":
     main()
