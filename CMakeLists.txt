@@ -52,6 +52,9 @@ add_executable(g2fn_cli apps/g2fn_cli.cpp)
 target_include_directories(g2fn_cli PRIVATE third_party)
 target_link_libraries(g2fn_cli PRIVATE g2fn_core g2fn_text)
 
+add_executable(g2fn_mtp_probe apps/g2fn_mtp_probe.cpp)
+target_link_libraries(g2fn_mtp_probe PRIVATE g2fn_core)
+
 add_executable(g2fn_server apps/g2fn_server.cpp third_party/httplib/httplib.cpp)
 target_include_directories(g2fn_server PRIVATE third_party)
 target_link_libraries(g2fn_server PRIVATE g2fn_core g2fn_text)

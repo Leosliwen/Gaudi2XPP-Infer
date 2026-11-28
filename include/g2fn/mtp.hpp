@@ -1,0 +1,28 @@
+#pragma once
+
+#include "g2fn/weights.hpp"
+
+namespace g2e {
+
+// Flash-Next's native draft layer. A row pairs the preceding target/draft
+// residual with the current token and predicts the token after it.
+class MtpDraft {
+public:
+    MtpDraft(const Device& dev, const Stream& stream, const WeightPack& draft,
+             const WeightPack& target, uint32_t capacity);
+    ~MtpDraft();
+
+    // Observe a confirmed cell without running attention, MoE or the LM head.
+    void observe(const DeviceBuffer& residual, uint64_t offset, int32_t token);
+    int32_t predict(const DeviceBuffer& residual, uint64_t offset, int32_t token,
+                    float* logits_out = nullptr);
+    const DeviceBuffer& output_residual() const;
+    uint32_t size() const;
+    void rewind(uint32_t rows);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace g2e

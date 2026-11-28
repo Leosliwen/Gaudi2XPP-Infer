@@ -1,10 +1,12 @@
 #include "g2fn/flash_next.hpp"
 #include "g2fn/numeric.hpp"
+#include "g2fn/mtp.hpp"
 #include <perf_lib_layer_params.h>
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -436,6 +438,262 @@ int64_t steady_ns() {
 }
 
 }  // namespace
+
+
+struct MtpDraft::Impl {
+    const Device& dev;
+    const Stream& stream;
+    const WeightPack& draft;
+    const WeightPack& target;
+    FlashNextConfig cfg;
+    uint32_t capacity;
+    uint32_t rows = 0;
+    const uint64_t kv_bytes;
+    DeviceBuffer ids, cos, sin, init, q, gate, inj, k_cache, v_cache, mask, output, argmax, logits;
+    HostBuffer host_ids, host_rope, host_mask, host_argmax, host_logits;
+    std::unique_ptr<Recipe> prep;
+    std::map<uint32_t, std::unique_ptr<Recipe>> finish;
+
+    static FlashNextConfig geometry(const WeightPack& draft, const WeightPack& target) {
+        auto cfg = FlashNextConfig::from_pack(target);
+        const auto meta = nlohmann::json::parse(draft.header_json());
+        if (meta.value("kind", "") != "flash-next-native-mtp" || cfg.stage != 1) {
+            throw std::invalid_argument("MTP requires a native draft pack and a stage-1 target pack");
+        }
+        const auto& c = meta.at("config");
+        const auto& mtp = c.at("mtp");
+        if (c.at("hidden_size") != cfg.hidden || c.at("hc_count") != cfg.hc_count ||
+            c.at("vocab_size") != cfg.vocab || c.at("num_attention_heads") != cfg.heads ||
+            c.at("num_key_value_heads") != cfg.kv_heads || c.at("head_dim") != cfg.head_dim ||
+            c.at("num_experts") != cfg.num_experts || c.at("moe_intermediate_size") != cfg.moe_inter ||
+            mtp.at("num_hidden_layers") != 1 || cfg.hidden != 2560 || cfg.rotary_dim != 64) {
+            throw std::invalid_argument("MTP pack geometry differs from the Flash-Next target");
+        }
+        cfg.rope_theta = mtp.at("rope_theta").get<double>();
+        return cfg;
+    }
+
+    Impl(const Device& device, const Stream& st, const WeightPack& dw,
+         const WeightPack& tw, uint32_t max_rows)
+        : dev(device), stream(st), draft(dw), target(tw), cfg(geometry(dw, tw)),
+          capacity(max_rows), kv_bytes(uint64_t(cfg.kv_heads) * cfg.head_dim * 2) {
+        if (capacity < 1 || capacity > 262144) throw std::invalid_argument("MTP capacity outside model limits");
+        const uint64_t q_bytes = uint64_t(cfg.heads) * cfg.head_dim * 2;
+        const uint64_t residual_bytes = uint64_t(cfg.hc_hidden()) * 2;
+        const uint64_t rope_bytes = uint64_t(cfg.rotary_dim / 2) * sizeof(float);
+        ids = DeviceBuffer(dev, sizeof(int32_t));
+        cos = DeviceBuffer(dev, rope_bytes);
+        sin = DeviceBuffer(dev, rope_bytes);
+        init = DeviceBuffer(dev, residual_bytes);
+        q = DeviceBuffer(dev, q_bytes);
+        gate = DeviceBuffer(dev, q_bytes);
+        inj = DeviceBuffer(dev, uint64_t(cfg.hc_count) * 2);
+        k_cache = DeviceBuffer(dev, capacity * kv_bytes);
+        v_cache = DeviceBuffer(dev, capacity * kv_bytes);
+        mask = DeviceBuffer(dev, uint64_t(capacity) * 2);
+        output = DeviceBuffer(dev, residual_bytes);
+        argmax = DeviceBuffer(dev, sizeof(int32_t));
+        logits = DeviceBuffer(dev, uint64_t(cfg.vocab) * sizeof(float));
+        host_ids = HostBuffer(dev, ids.size());
+        host_rope = HostBuffer(dev, rope_bytes * 2);
+        host_mask = HostBuffer(dev, mask.size());
+        host_argmax = HostBuffer(dev, argmax.size());
+        host_logits = HostBuffer(dev, logits.size());
+        stream.zero(k_cache, 0, k_cache.size());
+        stream.zero(v_cache, 0, v_cache.size());
+        stream.synchronize();
+    }
+
+    Recipe& prepare_recipe() {
+        if (prep) return *prep;
+        const uint64_t H = cfg.hidden, C = cfg.hc_count, CH = cfg.hc_hidden();
+        const uint64_t NH = cfg.heads, NK = cfg.kv_heads, D = cfg.head_dim, R = cfg.rotary_dim;
+        GraphBuilder g(dev);
+        Ops o(g);
+        const auto residual = g.input("residual", DType::BF16, {1, CH});
+        const auto token = g.input("ids", DType::I32, {1});
+        const auto embeddings = g.input("embed_tokens", DType::BF16, {cfg.vocab, H});
+        const auto en = g.input("mtp.norm_embedding", DType::BF16, {H});
+        const auto hn = g.input("mtp.norm_hidden", DType::BF16, {CH});
+        const auto ep = g.input("mtp.fc_embedding", DType::BF16, {H, H});
+        const auto hp = g.input("mtp.fc_hidden", DType::BF16, {H, H});
+        const auto embedding = o.gather_rows(embeddings, token, "emb");
+        const auto hidden_rows = o.reshape(o.rms_norm(residual, hn, cfg.eps, true, "pn"),
+                                          {C, H}, "hr");
+        const auto emb_proj = o.linear_bf16(o.rms_norm(embedding, en, cfg.eps, true, "en"), ep, "ep");
+        const auto initial = o.reshape(o.add(o.linear_bf16(hidden_rows, hp, "hp"), emb_proj, "sum"),
+                                       {1, CH}, "init_flat");
+        emit_out(g, "initial", initial);
+        const auto an = g.input("L0.ahc.norm", DType::BF16, {CH});
+        const auto ad = g.input("L0.ahc.down", DType::BF16, {cfg.hc_lowrank, CH});
+        const auto au = g.input("L0.ahc.up", DType::BF16, {CH, cfg.hc_lowrank});
+        const auto ai = g.input("L0.ahc.inj", DType::BF16, {C, CH});
+        const auto ahc = build_gated_residual_pre(o, cfg, 1, initial, an, ad, au, ai, true, "ahc");
+        emit_out(g, "inject", ahc.inj_w);
+        const auto w = g.input("L0.attn.qkv", DType::BF16, {(NH * 2 + NK * 2) * D, H});
+        const auto qn = g.input("L0.attn.qn", DType::BF16, {D});
+        const auto kn = g.input("L0.attn.kn", DType::BF16, {D});
+        const auto c = g.input("cos", DType::F32, {1, R / 2});
+        const auto s = g.input("sin", DType::F32, {1, R / 2});
+        const auto qkv = o.split(o.linear_bf16(ahc.mixed, w, "qkv"), 1,
+                                 {NH * 2 * D, NK * D, NK * D}, "qkvsp");
+        const auto qg = o.split(o.reshape(qkv[0], {1, NH, 2 * D}, "qg"), 2, {D, D}, "qgsp");
+        const auto keys = o.reshape(qkv[1], {1, NK, D}, "keys");
+        emit_out(g, "query", build_partial_rope(o, 1, NH, D, R, o.rms_norm(qg[0], qn, cfg.eps, true, "qn"), c, s, "qr"));
+        emit_out(g, "key", build_partial_rope(o, 1, NK, D, R, o.rms_norm(keys, kn, cfg.eps, true, "kn"), c, s, "kr"));
+        emit_out(g, "value", o.reshape(qkv[2], {1, NK, D}, "values"));
+        emit_out(g, "gate", o.reshape(qg[1], {1, NH * D}, "gate_flat"));
+        prep = g.compile("fn_mtp_project_1");
+        return *prep;
+    }
+
+    Recipe& finish_recipe(uint32_t cells) {
+        auto& recipe = finish[cells];
+        if (recipe) return *recipe;
+        const uint64_t H = cfg.hidden, CH = cfg.hc_hidden();
+        const uint64_t NH = cfg.heads, NK = cfg.kv_heads, D = cfg.head_dim;
+        const uint64_t E = cfg.num_experts, I = cfg.moe_inter;
+        GraphBuilder g(dev);
+        Ops o(g);
+        const auto query = g.input("query", DType::BF16, {1, NH, D});
+        const auto keys = g.input("keys", DType::BF16, {cells, NK, D});
+        const auto values = g.input("values", DType::BF16, {cells, NK, D});
+        const auto visible = g.input("mask", DType::BF16, {1, cells});
+        const auto gated = o.mul(build_sdpa_gqa(g, o, query, keys, values, visible, 1, cells, NH, NK, D, "attn"),
+                                 o.sigmoid(g.input("gate", DType::BF16, {1, NH * D}), "sg"), "gated");
+        const auto aw = g.input("L0.attn.o", DType::BF16, {H, NH * D});
+        const auto initial = g.input("initial", DType::BF16, {1, CH});
+        const auto ai = g.input("inject", DType::BF16, {1, cfg.hc_count});
+        const auto mid = build_gated_residual_inject(o, cfg, 1, initial, o.linear_bf16(gated, aw, "ao"), ai, "aadd");
+        const auto mn = g.input("L0.mhc.norm", DType::BF16, {CH});
+        const auto md = g.input("L0.mhc.down", DType::BF16, {cfg.hc_lowrank, CH});
+        const auto mu = g.input("L0.mhc.up", DType::BF16, {CH, cfg.hc_lowrank});
+        const auto mi = g.input("L0.mhc.inj", DType::BF16, {cfg.hc_count, CH});
+        const auto mhc = build_gated_residual_pre(o, cfg, 1, mid, mn, md, mu, mi, true, "mhc");
+        const auto router = g.input("L0.moe.gate", DType::BF16, {E, H});
+        const auto shu = g.input("L0.moe.sh_gu", DType::BF16, {2 * cfg.sh_inter, H});
+        const auto shd = g.input("L0.moe.sh_dn", DType::BF16, {H, cfg.sh_inter});
+        const auto shg = g.input("L0.moe.sh_gate", DType::BF16, {1, H});
+        const auto rs = build_router_and_shared_nodes(o, cfg, 1, mhc.mixed, router, shu, shd, shg, "moe");
+        const auto w0 = g.input("experts_low", DType::F8, {E / 2, 2 * I, H});
+        const auto w1 = g.input("experts_high", DType::F8, {E - E / 2, 2 * I, H});
+        const auto sg = g.input("L0.moe.gu.s", DType::F32, {E, 2 * I});
+        const auto dw = g.input("L0.moe.dn.w", DType::F8, {E, H, I});
+        const auto ds = g.input("L0.moe.dn.s", DType::F32, {E, H});
+        const auto moe = build_decode_moe_tpc(g, o, cfg, mhc.mixed, rs.topk_idx, rs.topk_w_f32,
+                                               rs.shared_out, w0, w1, sg, dw, ds, "experts");
+        const auto result = build_gated_residual_inject(o, cfg, 1, mid, moe, mhc.inj_w, "madd");
+        emit_out(g, "draft_residual", result);
+        const auto fn = g.input("hc_mixer.norm", DType::BF16, {CH});
+        const auto fd = g.input("hc_mixer.down", DType::BF16, {cfg.hc_lowrank, CH});
+        const auto fu = g.input("hc_mixer.up", DType::BF16, {CH, cfg.hc_lowrank});
+        const auto pooled = build_gated_residual_pre(o, cfg, 1, result, fn, fd, fu, kNoTensor, false, "head").mixed;
+        TensorId scores;
+        if (target.has("lm_head.w")) {
+            const auto w = g.input("lm_head.w", DType::F8, {cfg.vocab, H});
+            const auto s = g.input("lm_head.s", DType::F32, {cfg.vocab});
+            auto [x, xs] = quantize_row_fast(g, o, pooled, "head_q");
+            scores = o.cast(fp8_gemm_fast(g, o, x, xs, w, s, "lm"), DType::F32, "scores");
+        } else {
+            const auto w = g.input("lm_head", DType::BF16, {cfg.vocab, H});
+            scores = o.linear_bf16(pooled, w, "scores", DType::F32);
+        }
+        emit_out(g, "logits", scores);
+        emit_out(g, "argmax", o.reshape(o.argmax(scores, "best"), {1}, "best_row"));
+        recipe = g.compile("fn_mtp_dense_" + std::to_string(cells));
+        return *recipe;
+    }
+
+    void bind_weights(const Recipe& recipe, std::vector<Binding>& bindings) const {
+        for (const auto& t : recipe.tensors()) {
+            if (draft.has(t.name)) {
+                draft.check(t.name, t.dtype, t.shape);
+                bindings.push_back(draft.bind(t.name, t.name));
+            } else if (t.name.starts_with("lm_head")) {
+                target.check(t.name, t.dtype, t.shape);
+                bindings.push_back(target.bind(t.name, t.name));
+            } else if (t.name == "experts_low" || t.name == "experts_high") {
+                const auto E = cfg.num_experts;
+                const std::vector<uint64_t> expected{E, 2 * cfg.moe_inter, cfg.hidden};
+                draft.check("L0.moe.gu.w", DType::F8, expected);
+                const uint64_t offset = t.name == "experts_high" ? uint64_t(E / 2) * expected[1] * expected[2] : 0;
+                bindings.push_back(draft.bind_slice(t.name, "L0.moe.gu.w", offset));
+            }
+        }
+    }
+
+    void prepare_row(const DeviceBuffer& residual, uint64_t offset, int32_t token) {
+        if (rows >= capacity || token < 0 || uint32_t(token) >= cfg.vocab) {
+            throw std::out_of_range("MTP row or token exceeds its bounds");
+        }
+        auto& recipe = prepare_recipe();
+        std::vector<Binding> b = {
+            {"residual", &residual, offset}, {"ids", &ids, 0}, {"cos", &cos, 0}, {"sin", &sin, 0},
+            {"initial", &init, 0}, {"query", &q, 0}, {"gate", &gate, 0}, {"inject", &inj, 0},
+            {"key", &k_cache, rows * kv_bytes}, {"value", &v_cache, rows * kv_bytes},
+        };
+        bind_weights(recipe, b);
+        *host_ids.as<int32_t>() = token;
+        const uint32_t half = cfg.rotary_dim / 2;
+        auto* rope = host_rope.as<float>();
+        for (uint32_t i = 0; i < half; ++i) {
+            const auto angle = double(rows) * std::pow(cfg.rope_theta, -double(i) / half);
+            rope[i] = float(std::cos(angle));
+            rope[i + half] = float(std::sin(angle));
+        }
+        stream.upload(host_ids, 0, ids, 0, ids.size());
+        stream.upload(host_rope, 0, cos, 0, cos.size());
+        stream.upload(host_rope, cos.size(), sin, 0, sin.size());
+        recipe.enqueue(stream, b);
+    }
+};
+
+MtpDraft::MtpDraft(const Device& dev, const Stream& stream, const WeightPack& draft,
+                   const WeightPack& target, uint32_t capacity)
+    : impl_(std::make_unique<Impl>(dev, stream, draft, target, capacity)) {}
+
+MtpDraft::~MtpDraft() = default;
+
+void MtpDraft::observe(const DeviceBuffer& residual, uint64_t offset, int32_t token) {
+    auto& p = *impl_;
+    p.prepare_row(residual, offset, token);
+    p.stream.synchronize();
+    ++p.rows;
+}
+
+int32_t MtpDraft::predict(const DeviceBuffer& residual, uint64_t offset, int32_t token, float* logits_out) {
+    auto& p = *impl_;
+    const auto next = p.rows + 1;
+    if (next > p.capacity) throw std::out_of_range("MTP KV capacity exceeded");
+    const uint32_t cells = std::min(p.capacity, std::max(128u, std::bit_ceil(next)));
+    auto& r = p.finish_recipe(cells);
+    auto* mask = p.host_mask.as<uint16_t>();
+    std::fill_n(mask, next, uint16_t(0));
+    std::fill(mask + next, mask + cells, to_bf16(-1e9f));
+    std::vector<Binding> b = {
+        {"query", &p.q, 0}, {"keys", &p.k_cache, 0}, {"values", &p.v_cache, 0}, {"mask", &p.mask, 0},
+        {"initial", &p.init, 0}, {"gate", &p.gate, 0}, {"inject", &p.inj, 0},
+        {"draft_residual", &p.output, 0}, {"argmax", &p.argmax, 0}, {"logits", &p.logits, 0},
+    };
+    p.bind_weights(r, b);
+    p.prepare_row(residual, offset, token);
+    p.stream.upload(p.host_mask, 0, p.mask, 0, uint64_t(cells) * 2);
+    r.enqueue(p.stream, b);
+    p.stream.download(p.argmax, 0, p.host_argmax, 0, p.argmax.size());
+    if (logits_out) p.stream.download(p.logits, 0, p.host_logits, 0, p.logits.size());
+    p.stream.synchronize();
+    if (logits_out) std::memcpy(logits_out, p.host_logits.data(), p.logits.size());
+    ++p.rows;
+    return *p.host_argmax.as<int32_t>();
+}
+
+const DeviceBuffer& MtpDraft::output_residual() const { return impl_->output; }
+uint32_t MtpDraft::size() const { return impl_->rows; }
+
+void MtpDraft::rewind(uint32_t rows) {
+    if (rows > size()) throw std::invalid_argument("MTP rewind cannot advance KV");
+    impl_->rows = rows;
+}
 
 int FlashNextStage::chunk_idx(uint32_t S) {
     if (S == 1) return 0;
