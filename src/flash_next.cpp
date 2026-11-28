@@ -502,7 +502,7 @@ struct MtpDraft::Impl {
         argmax = DeviceBuffer(dev, sizeof(int32_t));
         logits = DeviceBuffer(dev, uint64_t(cfg.vocab) * sizeof(float));
         host_ids = HostBuffer(dev, ids.size());
-        host_rope = HostBuffer(dev, rope_bytes * 2);
+        host_rope = HostBuffer(dev, cos.size() + sin.size());
         host_mask = HostBuffer(dev, mask.size());
         host_argmax = HostBuffer(dev, argmax.size());
         host_logits = HostBuffer(dev, logits.size());
