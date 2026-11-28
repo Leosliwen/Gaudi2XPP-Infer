@@ -1,0 +1,119 @@
+#pragma once
+
+#include "g2fn/runtime.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace g2e {
+
+enum class P2PCmd : uint32_t {
+    NONE = 0,
+    STEP = 1,       // Execute Stage 1 forward on activations already pushed via PCIe P2P into rx_buf
+    RESET_KV = 2,   // Reset KV / GDN / QSA caches for a new sequence
+    SHUTDOWN = 3,   // Clean worker exit
+    VERIFY = 4,     // Check the direct DMA payload before inference
+    SAVE_CP = 5,    // Save HBM prefix checkpoint (pos = token pos, seq_len = slot)
+    RESTORE_CP = 6, // Restore HBM prefix checkpoint (seq_len = slot)
+};
+
+static constexpr uint32_t kMaxVocabLogits = 262144;
+
+struct P2PRequest {
+    P2PCmd cmd = P2PCmd::NONE;
+    uint32_t pos = 0;
+    uint32_t seq_len = 0;
+    uint32_t valid_len = 0;
+    uint64_t bytes = 0;
+    bool compute_head = false;
+    bool need_logits = false;
+    int32_t save_cp_slot = -1;  // If >= 0 on STEP, save checkpoint at (pos + seq_len) into this slot
+};
+
+struct P2PResult {
+    int32_t token = 0;
+    int64_t started_ns = 0;
+    int64_t finished_ns = 0;
+
+    double stage_ms() const { return double(finished_ns - started_ns) / 1e6; }
+};
+
+// Shared host memory carries commands and optional logits. Activations are copied
+// directly from HBM0 to HBM1 using the imported DMA-BUF mapping.
+struct alignas(64) P2PMailbox {
+    std::atomic<uint64_t> req_seq{0};
+    std::atomic<uint64_t> done_seq{0};
+    std::atomic<uint32_t> error_flag{0};
+
+    P2PRequest request;
+    P2PResult result;
+    char error_msg[256] = {};
+
+    // Full F32 logits for the last token when need_logits=1 (~1 MiB, written only when sampling/verifying)
+    float logits[kMaxVocabLogits];
+};
+
+// Manages the 2-process Pipeline Parallel cluster and PCIe P2P dmabuf channel.
+class P2PChannel {
+public:
+    // Must be called BEFORE synInitialize()! Forks into Rank 0 (parent) and Rank 1 (child).
+    static std::unique_ptr<P2PChannel> fork_cluster(uint64_t p2p_buf_bytes);
+    ~P2PChannel();
+
+    int rank() const { return rank_; }
+    uint64_t p2p_buf_bytes() const { return p2p_bytes_; }
+
+    void init_device_channel(const Device& dev);
+
+    const DeviceBuffer& rank1_rx_buffer() const { return *rx_buf_raw_; }
+    uint64_t rank1_rx_offset() const { return rx_aligned_offset_; }
+    uint64_t rank1_rx_va() const { return rx_aligned_va_; }
+
+    uint64_t rank0_remote_va() const { return remote_rx_va_; }
+
+    // Push activations via P2P DMA on `stream`, sync once, and signal Rank 1.
+    double rank0_submit(const Stream& stream, uint64_t local_src_va, const P2PRequest& request);
+    P2PResult rank0_collect();
+    void rank0_reset();
+    void rank0_save_cp(uint32_t slot, uint32_t pos);
+    void rank0_restore_cp(uint32_t slot);
+    void rank0_shutdown() noexcept;
+
+    P2PRequest rank1_wait_cmd();
+    void rank1_signal_done(P2PResult result = {});
+    void rank1_signal_error(const std::string& msg);
+
+    void rank0_verify(const Device& dev, const Stream& stream, uint64_t bytes);
+    void rank1_verify(const Device& dev, const Stream& stream, uint64_t bytes);
+
+    P2PMailbox* mailbox() { return mb_; }
+    const P2PMailbox* mailbox() const { return mb_; }
+
+private:
+    P2PChannel() = default;
+    int rank_ = 0;
+    pid_t child_pid_ = -1;
+    int sock_fd_ = -1;
+    P2PMailbox* mb_ = nullptr;
+    uint64_t p2p_bytes_ = 0;
+
+    std::unique_ptr<DeviceBuffer> rx_buf_raw_;
+    uint64_t rx_aligned_offset_ = 0;
+    uint64_t rx_aligned_va_ = 0;
+    int exported_dmabuf_fd_ = -1;
+
+    int dev_fd_ = -1;
+    int imported_dmabuf_fd_ = -1;
+    uint64_t remote_rx_va_ = 0;
+    uint64_t last_seq_ = 0;
+    uint64_t pending_seq_ = 0;
+    bool stopped_ = false;
+
+    void post(const P2PRequest& request);
+    void check_worker() const;
+    void unmap_peer() noexcept;
+};
+
+}  // namespace g2e
