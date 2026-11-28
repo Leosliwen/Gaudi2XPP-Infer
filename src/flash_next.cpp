@@ -452,7 +452,10 @@ struct MtpDraft::Impl {
     const uint64_t kv_bytes;
     DeviceBuffer ids, cos, sin, init, q, gate, inj, k_cache, v_cache, mask, output, argmax, logits;
     HostBuffer host_ids, host_rope, host_mask, host_argmax, host_logits;
+    static constexpr uint32_t kObserveRows = 128;
     std::unique_ptr<Recipe> prep;
+    std::map<uint32_t, std::unique_ptr<Recipe>> observe;
+    std::vector<double> inverse_freq;
     std::map<uint32_t, std::unique_ptr<Recipe>> finish;
 
     static FlashNextConfig geometry(const WeightPack& draft, const WeightPack& target) {
@@ -482,9 +485,12 @@ struct MtpDraft::Impl {
         const uint64_t q_bytes = uint64_t(cfg.heads) * cfg.head_dim * 2;
         const uint64_t residual_bytes = uint64_t(cfg.hc_hidden()) * 2;
         const uint64_t rope_bytes = uint64_t(cfg.rotary_dim / 2) * sizeof(float);
-        ids = DeviceBuffer(dev, sizeof(int32_t));
-        cos = DeviceBuffer(dev, rope_bytes);
-        sin = DeviceBuffer(dev, rope_bytes);
+        ids = DeviceBuffer(dev, kObserveRows * sizeof(int32_t));
+        cos = DeviceBuffer(dev, kObserveRows * rope_bytes);
+        sin = DeviceBuffer(dev, kObserveRows * rope_bytes);
+        for (uint32_t i = 0; i < cfg.rotary_dim / 2; ++i) {
+            inverse_freq.push_back(std::pow(cfg.rope_theta, -double(i) / (cfg.rotary_dim / 2)));
+        }
         init = DeviceBuffer(dev, residual_bytes);
         q = DeviceBuffer(dev, q_bytes);
         gate = DeviceBuffer(dev, q_bytes);
@@ -505,14 +511,15 @@ struct MtpDraft::Impl {
         stream.synchronize();
     }
 
-    Recipe& prepare_recipe() {
-        if (prep) return *prep;
+    Recipe& prepare_recipe(uint32_t S, bool kv_only) {
+        auto& recipe = kv_only ? observe[S] : prep;
+        if (recipe) return *recipe;
         const uint64_t H = cfg.hidden, C = cfg.hc_count, CH = cfg.hc_hidden();
         const uint64_t NH = cfg.heads, NK = cfg.kv_heads, D = cfg.head_dim, R = cfg.rotary_dim;
         GraphBuilder g(dev);
         Ops o(g);
-        const auto residual = g.input("residual", DType::BF16, {1, CH});
-        const auto token = g.input("ids", DType::I32, {1});
+        const auto residual = g.input("residual", DType::BF16, {S, CH});
+        const auto token = g.input("ids", DType::I32, {S});
         const auto embeddings = g.input("embed_tokens", DType::BF16, {cfg.vocab, H});
         const auto en = g.input("mtp.norm_embedding", DType::BF16, {H});
         const auto hn = g.input("mtp.norm_hidden", DType::BF16, {CH});
@@ -520,32 +527,36 @@ struct MtpDraft::Impl {
         const auto hp = g.input("mtp.fc_hidden", DType::BF16, {H, H});
         const auto embedding = o.gather_rows(embeddings, token, "emb");
         const auto hidden_rows = o.reshape(o.rms_norm(residual, hn, cfg.eps, true, "pn"),
-                                          {C, H}, "hr");
+                                          {uint64_t(S) * C, H}, "hr");
         const auto emb_proj = o.linear_bf16(o.rms_norm(embedding, en, cfg.eps, true, "en"), ep, "ep");
-        const auto initial = o.reshape(o.add(o.linear_bf16(hidden_rows, hp, "hp"), emb_proj, "sum"),
-                                       {1, CH}, "init_flat");
-        emit_out(g, "initial", initial);
+        const auto h3 = o.reshape(o.linear_bf16(hidden_rows, hp, "hp"), {S, C, H}, "h3");
+        const auto e3 = o.reshape(emb_proj, {S, 1, H}, "e3");
+        const auto initial = o.reshape(o.add(h3, e3, "sum"), {S, CH}, "init_flat");
+        if (!kv_only) emit_out(g, "initial", initial);
         const auto an = g.input("L0.ahc.norm", DType::BF16, {CH});
         const auto ad = g.input("L0.ahc.down", DType::BF16, {cfg.hc_lowrank, CH});
         const auto au = g.input("L0.ahc.up", DType::BF16, {CH, cfg.hc_lowrank});
-        const auto ai = g.input("L0.ahc.inj", DType::BF16, {C, CH});
-        const auto ahc = build_gated_residual_pre(o, cfg, 1, initial, an, ad, au, ai, true, "ahc");
-        emit_out(g, "inject", ahc.inj_w);
+        const auto ai = kv_only ? kNoTensor : g.input("L0.ahc.inj", DType::BF16, {C, CH});
+        const auto ahc = build_gated_residual_pre(o, cfg, S, initial, an, ad, au, ai, !kv_only, "ahc");
+        if (!kv_only) emit_out(g, "inject", ahc.inj_w);
         const auto w = g.input("L0.attn.qkv", DType::BF16, {(NH * 2 + NK * 2) * D, H});
-        const auto qn = g.input("L0.attn.qn", DType::BF16, {D});
+        const auto qn = kv_only ? kNoTensor : g.input("L0.attn.qn", DType::BF16, {D});
         const auto kn = g.input("L0.attn.kn", DType::BF16, {D});
-        const auto c = g.input("cos", DType::F32, {1, R / 2});
-        const auto s = g.input("sin", DType::F32, {1, R / 2});
+        const auto c = g.input("cos", DType::F32, {S, R / 2});
+        const auto s = g.input("sin", DType::F32, {S, R / 2});
         const auto qkv = o.split(o.linear_bf16(ahc.mixed, w, "qkv"), 1,
                                  {NH * 2 * D, NK * D, NK * D}, "qkvsp");
-        const auto qg = o.split(o.reshape(qkv[0], {1, NH, 2 * D}, "qg"), 2, {D, D}, "qgsp");
-        const auto keys = o.reshape(qkv[1], {1, NK, D}, "keys");
-        emit_out(g, "query", build_partial_rope(o, 1, NH, D, R, o.rms_norm(qg[0], qn, cfg.eps, true, "qn"), c, s, "qr"));
-        emit_out(g, "key", build_partial_rope(o, 1, NK, D, R, o.rms_norm(keys, kn, cfg.eps, true, "kn"), c, s, "kr"));
-        emit_out(g, "value", o.reshape(qkv[2], {1, NK, D}, "values"));
-        emit_out(g, "gate", o.reshape(qg[1], {1, NH * D}, "gate_flat"));
-        prep = g.compile("fn_mtp_project_1");
-        return *prep;
+        const auto keys = o.reshape(qkv[1], {S, NK, D}, "keys");
+        emit_out(g, "key", build_partial_rope(o, S, NK, D, R, o.rms_norm(keys, kn, cfg.eps, true, "kn"), c, s, "kr"));
+        emit_out(g, "value", o.reshape(qkv[2], {S, NK, D}, "values"));
+        if (!kv_only) {
+            const auto qg = o.split(o.reshape(qkv[0], {S, NH, 2 * D}, "qg"), 2, {D, D}, "qgsp");
+            emit_out(g, "query", build_partial_rope(o, S, NH, D, R,
+                     o.rms_norm(qg[0], qn, cfg.eps, true, "qn"), c, s, "qr"));
+            emit_out(g, "gate", o.reshape(qg[1], {S, NH * D}, "gate_flat"));
+        }
+        recipe = g.compile(kv_only ? "fn_mtp_observe_" + std::to_string(S) : "fn_mtp_project_1");
+        return *recipe;
     }
 
     Recipe& finish_recipe(uint32_t cells) {
@@ -623,28 +634,39 @@ struct MtpDraft::Impl {
         }
     }
 
-    void prepare_row(const DeviceBuffer& residual, uint64_t offset, int32_t token) {
-        if (rows >= capacity || token < 0 || uint32_t(token) >= cfg.vocab) {
+    void prepare_rows(const DeviceBuffer& residual, uint64_t offset,
+                      std::span<const int32_t> tokens, bool kv_only) {
+        if (tokens.empty() || tokens.size() > capacity - rows || tokens.size() > kObserveRows ||
+            std::any_of(tokens.begin(), tokens.end(), [&](int32_t t) { return t < 0 || uint32_t(t) >= cfg.vocab; })) {
             throw std::out_of_range("MTP row or token exceeds its bounds");
         }
-        auto& recipe = prepare_recipe();
+        auto& recipe = prepare_recipe(uint32_t(tokens.size()), kv_only);
         std::vector<Binding> b = {
             {"residual", &residual, offset}, {"ids", &ids, 0}, {"cos", &cos, 0}, {"sin", &sin, 0},
-            {"initial", &init, 0}, {"query", &q, 0}, {"gate", &gate, 0}, {"inject", &inj, 0},
             {"key", &k_cache, rows * kv_bytes}, {"value", &v_cache, rows * kv_bytes},
         };
-        bind_weights(recipe, b);
-        *host_ids.as<int32_t>() = token;
-        const uint32_t half = cfg.rotary_dim / 2;
-        auto* rope = host_rope.as<float>();
-        for (uint32_t i = 0; i < half; ++i) {
-            const auto angle = double(rows) * std::pow(cfg.rope_theta, -double(i) / half);
-            rope[i] = float(std::cos(angle));
-            rope[i + half] = float(std::sin(angle));
+        if (!kv_only) {
+            b.push_back({"initial", &init, 0});
+            b.push_back({"query", &q, 0});
+            b.push_back({"gate", &gate, 0});
+            b.push_back({"inject", &inj, 0});
         }
-        stream.upload(host_ids, 0, ids, 0, ids.size());
-        stream.upload(host_rope, 0, cos, 0, cos.size());
-        stream.upload(host_rope, cos.size(), sin, 0, sin.size());
+        bind_weights(recipe, b);
+        std::memcpy(host_ids.data(), tokens.data(), tokens.size_bytes());
+        auto* rope = host_rope.as<float>();
+        const auto half = inverse_freq.size();
+        const uint64_t count = tokens.size() * half;
+        for (size_t row = 0; row < tokens.size(); ++row) {
+            for (size_t i = 0; i < half; ++i) {
+                const auto angle = double(rows + row) * inverse_freq[i];
+                rope[row * half + i] = float(std::cos(angle));
+                rope[count + row * half + i] = float(std::sin(angle));
+            }
+        }
+        const uint64_t bytes = count * sizeof(float);
+        stream.upload(host_ids, 0, ids, 0, tokens.size_bytes());
+        stream.upload(host_rope, 0, cos, 0, bytes);
+        stream.upload(host_rope, bytes, sin, 0, bytes);
         recipe.enqueue(stream, b);
     }
 };
@@ -656,10 +678,23 @@ MtpDraft::MtpDraft(const Device& dev, const Stream& stream, const WeightPack& dr
 MtpDraft::~MtpDraft() = default;
 
 void MtpDraft::observe(const DeviceBuffer& residual, uint64_t offset, int32_t token) {
+    observe_rows(residual, offset, std::span<const int32_t>(&token, 1));
+}
+
+void MtpDraft::observe_rows(const DeviceBuffer& residual, uint64_t offset, std::span<const int32_t> tokens) {
     auto& p = *impl_;
-    p.prepare_row(residual, offset, token);
-    p.stream.synchronize();
-    ++p.rows;
+    const uint64_t stride = uint64_t(p.cfg.hc_hidden()) * 2;
+    if (tokens.size() > p.capacity - p.rows || offset > residual.size() ||
+        tokens.size() > (residual.size() - offset) / stride) {
+        throw std::out_of_range("MTP observation exceeds its input or cache capacity");
+    }
+    for (size_t row = 0; row < tokens.size();) {
+        const auto n = std::bit_floor(std::min<size_t>(Impl::kObserveRows, tokens.size() - row));
+        p.prepare_rows(residual, offset + row * stride, tokens.subspan(row, n), true);
+        p.stream.synchronize();
+        p.rows += uint32_t(n);
+        row += n;
+    }
 }
 
 int32_t MtpDraft::predict(const DeviceBuffer& residual, uint64_t offset, int32_t token, float* logits_out) {
@@ -677,7 +712,7 @@ int32_t MtpDraft::predict(const DeviceBuffer& residual, uint64_t offset, int32_t
         {"draft_residual", &p.output, 0}, {"argmax", &p.argmax, 0}, {"logits", &p.logits, 0},
     };
     p.bind_weights(r, b);
-    p.prepare_row(residual, offset, token);
+    p.prepare_rows(residual, offset, std::span<const int32_t>(&token, 1), false);
     p.stream.upload(p.host_mask, 0, p.mask, 0, uint64_t(cells) * 2);
     r.enqueue(p.stream, b);
     p.stream.download(p.argmax, 0, p.host_argmax, 0, p.argmax.size());
@@ -4141,12 +4176,10 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                 P2PResult result{token, start, 0};
                 if (mtp) {
                     const auto& hidden = stage1.output_hyper();
-                    for (uint32_t i = 0; i < vlen; ++i) {
-                        if (request.pos + i > 0) {
-                            mtp->observe(previous_residual, 0, p2p->mailbox()->mtp_tokens[i]);
-                        }
-                        stream1.copy(hidden, uint64_t(i) * step_bytes, previous_residual, 0, step_bytes);
-                    }
+                    const auto tokens = std::span(p2p->mailbox()->mtp_tokens, vlen);
+                    if (request.pos > 0) mtp->observe(previous_residual, 0, tokens.front());
+                    mtp->observe_rows(hidden, 0, tokens.subspan(1));
+                    stream1.copy(hidden, uint64_t(vlen - 1) * step_bytes, previous_residual, 0, step_bytes);
                     if (request.save_cp_slot >= 0) save_draft_checkpoint(uint32_t(request.save_cp_slot));
                     const uint32_t pos_after = request.pos + vlen;
                     if (request.compute_head && !request.need_logits && !request.defer_draft &&

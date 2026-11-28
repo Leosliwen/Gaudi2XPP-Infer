@@ -14,6 +14,7 @@ public:
 
     // Observe a confirmed cell without running attention, MoE or the LM head.
     void observe(const DeviceBuffer& residual, uint64_t offset, int32_t token);
+    void observe_rows(const DeviceBuffer& residual, uint64_t offset, std::span<const int32_t> tokens);
     int32_t predict(const DeviceBuffer& residual, uint64_t offset, int32_t token,
                     float* logits_out = nullptr);
     const DeviceBuffer& output_residual() const;
