@@ -63,7 +63,7 @@ void usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --model-dir DIR --stage0 PATH --stage1 PATH [--ple-meta PATH]\n"
         "          [--host 0.0.0.0] [--port 8000] [--served-model-name NAME]\n"
-        "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192] [--populate-ple] [--verify-p2p]\n", prog);
+        "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192] [--populate-ple] [--verify-p2p] [--mtp PATH]\n", prog);
 }
 
 }  // namespace
@@ -93,6 +93,7 @@ int main(int argc, char** argv) try {
         else if (a == "--max-ctx") opt.max_ctx = uint32_t(std::stoul(need()));
         else if (a == "--populate-ple") opt.populate_ple = true;
         else if (a == "--verify-p2p") opt.verify_p2p = true;
+        else if (a == "--mtp") opt.mtp_pack = need();
         else { usage(argv[0]); return 2; }
     }
 
@@ -116,6 +117,12 @@ int main(int argc, char** argv) try {
     const int32_t eos1 = tok.token_id("<|endoftext|>");
     std::mutex engine_mu;
     std::vector<float> logits(engine->vocab_size());
+    const auto log_drafts = [&](uint64_t before_proposed, uint64_t before_accepted) {
+        if (opt.mtp_pack.empty()) return;
+        std::fprintf(stderr, "[MTP] accepted=%llu proposed=%llu\n",
+                     static_cast<unsigned long long>(engine->draft_accepted() - before_accepted),
+                     static_cast<unsigned long long>(engine->draft_attempted() - before_proposed));
+    };
 
     httplib::Server svr;
 
@@ -230,6 +237,8 @@ int main(int argc, char** argv) try {
 
         if (!stream) {
             std::lock_guard lock(engine_mu);
+            const auto before_proposed = engine->draft_attempted();
+            const auto before_accepted = engine->draft_accepted();
             std::mt19937_64 rng(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
             const bool sampled = (temperature > 1e-6f);
             uint32_t cached_toks = 0;
@@ -246,18 +255,32 @@ int main(int argc, char** argv) try {
             int comp_toks = 0;
             std::string finish = "length";
 
-            for (int step = 0; step < max_tokens; ++step) {
-                if (next_tok == eos0 || next_tok == eos1) { finish = "stop"; break; }
-                comp_toks++;
-                auto d = parser.feed(detok.push(next_tok), false);
+            auto emit_token = [&](int32_t token) {
+                if (token == eos0 || token == eos1) { finish = "stop"; return false; }
+                ++comp_toks;
+                auto d = parser.feed(detok.push(token), false);
                 content += d.content;
                 reasoning += d.reasoning;
                 tcalls.insert(tcalls.end(), d.tool_calls.begin(), d.tool_calls.end());
-                if (step + 1 >= max_tokens || pos >= opt.max_ctx - 1) break;
-                next_tok = engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr);
-                if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
+                return true;
+            };
+            while (comp_toks < max_tokens && emit_token(next_tok)) {
+                if (comp_toks >= max_tokens || pos >= opt.max_ctx - 1) break;
+                if (!sampled && !opt.mtp_pack.empty()) {
+                    const bool room = max_tokens - comp_toks >= 2 && opt.max_ctx - pos >= 3;
+                    const auto decoded = engine->decode_greedy(next_tok, pos++, room);
+                    next_tok = decoded.next;
+                    if (decoded.accepted >= 0) {
+                        ++pos;
+                        if (!emit_token(decoded.accepted)) break;
+                    }
+                } else {
+                    next_tok = engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr);
+                    if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
+                }
             }
             engine->checkpoint_current();
+            log_drafts(before_proposed, before_accepted);
             const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
             const uint32_t new_prompt = uint32_t(ids.size()) - cached_toks;
             std::fprintf(stderr, "[REQ] non-stream prompt=%zu (cached=%u, new=%u) prefill=%.1f ms (%.1f tok/s) | decode=%d tok in %.1f ms (%.1f tok/s)\n",
@@ -293,6 +316,8 @@ int main(int argc, char** argv) try {
             res.set_header("X-Accel-Buffering", "no");
             res.set_chunked_content_provider("text/event-stream", [&, ids, cid, created, max_tokens, temperature, top_p, top_k, enable_thinking, tools, include_usage](size_t, httplib::DataSink& sink) {
                 std::lock_guard lock(engine_mu);
+                const auto before_proposed = engine->draft_attempted();
+                const auto before_accepted = engine->draft_accepted();
                 std::mt19937_64 rng(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
                 const bool sampled = (temperature > 1e-6f);
                 uint32_t cached_toks = 0;
@@ -346,16 +371,29 @@ int main(int argc, char** argv) try {
                 };
 
                 int comp_toks = 0;
-                for (int step = 0; step < max_tokens; ++step) {
-                    if (next_tok == eos0 || next_tok == eos1) { finish = "stop"; break; }
-                    comp_toks++;
-                    if (!emit_delta(parser.feed(detok.push(next_tok), false))) break;
-                    if (step + 1 >= max_tokens || pos >= opt.max_ctx - 1) break;
+                auto emit_token = [&](int32_t token) {
+                    if (token == eos0 || token == eos1) { finish = "stop"; return false; }
+                    ++comp_toks;
+                    return emit_delta(parser.feed(detok.push(token), false));
+                };
+                while (comp_toks < max_tokens && emit_token(next_tok)) {
+                    if (comp_toks >= max_tokens || pos >= opt.max_ctx - 1) break;
                     if (sink.is_writable && !sink.is_writable()) { client_gone = true; break; }
-                    next_tok = engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr);
-                    if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
+                    if (!sampled && !opt.mtp_pack.empty()) {
+                        const bool room = max_tokens - comp_toks >= 2 && opt.max_ctx - pos >= 3;
+                        const auto decoded = engine->decode_greedy(next_tok, pos++, room);
+                        next_tok = decoded.next;
+                        if (decoded.accepted >= 0) {
+                            ++pos;
+                            if (!emit_token(decoded.accepted)) break;
+                        }
+                    } else {
+                        next_tok = engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr);
+                        if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
+                    }
                 }
                 engine->checkpoint_current();
+                log_drafts(before_proposed, before_accepted);
                 const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
                 const uint32_t new_prompt = uint32_t(ids.size()) - cached_toks;
                 std::fprintf(stderr, "[REQ] stream prompt=%zu (cached=%u, new=%u) prefill=%.1f ms (%.1f tok/s) | decode=%d tok in %.1f ms (%.1f tok/s)%s\n",

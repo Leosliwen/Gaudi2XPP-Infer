@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -4069,12 +4070,21 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
             std::unique_ptr<WeightPack> draft_pack;
             std::unique_ptr<MtpDraft> mtp;
             DeviceBuffer previous_residual;
+            DeviceBuffer draft_checkpoints;
+            std::array<int32_t, FlashNextStage::kMaxCheckpoints> draft_cp_rows;
+            draft_cp_rows.fill(-1);
             if (!opt.mtp_pack.empty()) {
                 draft_pack = std::make_unique<WeightPack>(opt.mtp_pack);
                 draft_pack->upload(dev1, stream1);
                 mtp = std::make_unique<MtpDraft>(dev1, stream1, *draft_pack, *pack1, opt.max_ctx);
                 previous_residual = DeviceBuffer(dev1, step_bytes);
+                draft_checkpoints = DeviceBuffer(dev1, step_bytes * draft_cp_rows.size());
             }
+            const auto save_draft_checkpoint = [&](uint32_t slot) {
+                if (!mtp) return;
+                draft_cp_rows.at(slot) = int32_t(mtp->size());
+                stream1.copy(previous_residual, 0, draft_checkpoints, step_bytes * slot, step_bytes);
+            };
             stage1.warmup_recipes();
             p2p->init_device_channel(dev1);
 
@@ -4086,18 +4096,29 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                 }
                 if (request.cmd == P2PCmd::RESET_KV) {
                     stage1.reset_state();
-                    if (mtp) mtp->rewind(0);
+                    if (mtp) {
+                        mtp->rewind(0);
+                        draft_cp_rows.fill(-1);
+                    }
                     p2p->rank1_signal_done();
                     continue;
                 }
                 if (request.cmd == P2PCmd::SAVE_CP) {
                     stage1.save_checkpoint(request.seq_len, request.pos);
+                    save_draft_checkpoint(request.seq_len);
                     stream1.synchronize();
                     p2p->rank1_signal_done();
                     continue;
                 }
                 if (request.cmd == P2PCmd::RESTORE_CP) {
                     stage1.restore_checkpoint(request.seq_len);
+                    if (mtp) {
+                        const auto rows = draft_cp_rows.at(request.seq_len);
+                        if (rows < 0) throw std::runtime_error("Invalid MTP checkpoint slot");
+                        mtp->rewind(uint32_t(rows));
+                        stream1.copy(draft_checkpoints, step_bytes * request.seq_len, previous_residual, 0, step_bytes);
+                        stream1.synchronize();
+                    }
                     p2p->rank1_signal_done();
                     continue;
                 }
@@ -4126,6 +4147,7 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                         }
                         stream1.copy(hidden, uint64_t(i) * step_bytes, previous_residual, 0, step_bytes);
                     }
+                    if (request.save_cp_slot >= 0) save_draft_checkpoint(uint32_t(request.save_cp_slot));
                     const uint32_t pos_after = request.pos + vlen;
                     if (request.compute_head && !request.need_logits && !request.defer_draft &&
                         opt.max_ctx - pos_after >= 2) {
@@ -4316,11 +4338,6 @@ int32_t DualCardFlashNext::prefill_cached(std::span<const int32_t> prompt_ids, f
         throw std::invalid_argument("Prompt token ID outside model vocabulary");
     }
 
-    if (mtp_enabled_) {
-        reset();
-        if (out_cached_tokens) *out_cached_tokens = 0;
-        return prefill_range(prompt_ids, 0, last_logits_out, out_total_ms, out_p2p_ms, out_overlap_ms, should_cancel);
-    }
     uint32_t lcp = 0;
     const uint32_t max_lcp = uint32_t(std::min(active_tokens_.size(), prompt_ids.size()));
     while (lcp < max_lcp && active_tokens_[lcp] == prompt_ids[lcp]) ++lcp;
