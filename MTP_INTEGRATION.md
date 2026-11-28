@@ -13,7 +13,7 @@
 
 内置 MTP 和 DFlash2 是两种草稿方式。当前 FP8 原始检查点已包含所需的原生 MTP 权重。DFlash2 需要自己的草稿模型运行器、目标多层特征和验证器。发布方的示例使用带特征捕获补丁的 SGLang。[Inco AI DFlash2 模型卡](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) · [Qwen FP8 检查点](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8)
 
-## 当前 GaudiInfer 的缺口
+## v8s 基线的缺口
 
 - `tools/convert_flash_next.py` 当前只遍历主干的 `model.language_model.layers.*`，再打包嵌入和输出头。原生 MTP 需要从本地 `mtp.*` 转成额外 Gaudi 权重包，沿用现有 FP8 block scale 解码和专家重定标。
 - `src/flash_next.cpp` 的 Stage 1 当前对最后一个有效位置执行 LM head。原生 MTP 宜放在 Stage 1，使用该卡上的主干 pre-head 四路 HyperConnection 残差和共享 LM head，并从主干嵌入权重取得对齐到下一位置的 token embedding。草稿层需要独立 KV 状态。若在 Stage 1 复制 embedding，需计入 HBM。
@@ -23,6 +23,50 @@
 
 本机 `/nvme/strata-gaudi2/build-release/strata-hpu --help` 已列出 `--mtp RUNTIME_DIR` 和 `--spec T`。对应实现位于 `/nvme/strata-gaudi2/source/hpu/src/mtp.cpp`、`mtp_weights.cpp` 和 `mtp_window_flow.cpp`。该参数接收 Strata 自身的 MTP 权重格式，可参考其 Gaudi2 实现。当前 v8s 的 `g2fn_server --help` 没有该选项。
 
-## 本轮记录
+## 初始核查记录
 
-保存本核查记录。通过 safetensors 和 G2EW 头部核查现有张量，通过两个可执行文件的帮助选项确认开关，并检查 18128 的健康端点。当前进程仍在运行。本轮没有部署或验收 MTP 运行时。
+保存本核查记录。通过 safetensors 和 G2EW 头部核查现有张量，通过两个可执行文件的帮助选项确认开关，并检查 18128 的健康端点。当前进程仍在运行。初始核查阶段尚未部署 MTP。后续改动和验收记录见下方。
+
+## 原生 MTP 开发
+
+v8s 基线提交为 `b731b07`。本节更新的是 `codex/native-mtp` 分支。源码提交和运行文件分开管理，模型、权重包、recipe 缓存与测量日志均通过 `.gitignore` 留在部署环境。实验工作区为 `/nvme/GaudiInfer-FlashNext/runs/codex-mtp-git`。
+
+| 提交 | 改动 |
+|---|---|
+| `c6de15e` | `convert_flash_next.py --stages mtp` 从原始 FP8 checkpoint 单独打包 draft layer。复用专家 FP8 重定标，保留 BF16 嵌入和投影，复用 Stage 1 的 LM head。实机生成 31 个打包条目，数据约 3.70 GiB。 |
+| `38049e8` | 增加 Gaudi2 MTP 草稿计算，使用目标 residual 与共享 embedding，运行草稿 attention、HC、FP8 MoE 和共享 LM head。独立 probe 验证了 248,320 个有限 logits，连续预测两个候选，并在回滚后逐字节复现 logits。 |
+| `364354e` | 首轮 CLI 实验以 64 行预填充图验证两个有效位置。代码样例的贪心文本逐字节一致，12/12 个候选被接受，但解码仅为 26.17 tokens/s。 |
+| `625a4ed` | 切换为单 token 图上的 PP 重叠验证。Stage 1 计算当前真实 token 时，Stage 0 先计算草稿候选。候选匹配后才把激活传到 Stage 1。拒绝时仅回滚 Stage 0 到已确认位置，Stage 1 始终使用原有单 token 图。 |
+| `915a36d` | 增加 HTTP 服务的 `--mtp` 参数，贪心路径支持普通和 SSE 流式响应。已保存的前缀检查点附带 MTP 草稿行位置和末行残差，继续复用目标前缀。 |
+| `2b3f727` | 增加 `tools/verify_mtp.py`，对照普通解码与原生 MTP，校验生成文本、SSE、token 用量、前缀复用和长上下文。 |
+
+单流代码样例，32 token 输入、48 token 生成。选用生产 v8s 的 24/24 pack，两个运行的贪心输出逐字节一致。普通解码为 89.30 tokens/s，MTP 重叠版为 111.90 tokens/s，约 1.25 倍，接受 23/23，实测阶段重叠 127.70 ms。这是单条代码用例，性能取决于候选接受率。
+
+批量预填充提交为 `fd6a6fc` 和 `6a21f18`。已知前缀批量写入草稿 K/V，验证修复了批量 RoPE 固页缓冲区大小。最终 HTTP 验收在 `packs/native-mtp/mtp-http-wfl3rueh`，普通和 SSE 生成的内容、停止原因、输入输出 token 数全部匹配。共接受 71/82 个候选，覆盖 11 次拒绝。2,757 token 稀疏 QSA 重放复用了 2,048 个前缀 token。同一重放的预填充耗时是普通模式 480.5 ms、MTP 490.0 ms。首次长请求为 961.0 ms 和 1,404.9 ms，包含新 MTP recipe 的首次编译。最终 HTTP 中，代码流式解码为 94.2 → 112.1 tokens/s，故事流式为 93.9 → 98.7 tokens/s。
+
+已在原端口 18128 以 `--max-ctx 262144` 启动 MTP 分支。短代码请求显示实际候选被接受。9,125 token 长请求生成 `Paris`，另有普通采样请求通过。262K 是服务启动配置，端到端已测最长请求为 9,125 token。部署的进程与测试结果保存在 `packs/native-mtp/live-mtp.pid`、`live-mtp-final.log` 和 `live-validation.json`。原 v8s 启动参数保存在 `packs/native-mtp/v8s-service.json`。
+
+### 启动与复现
+
+以下为实验工作区命令。原服务部署目录和工作区路径不同。
+
+```bash
+base=/nvme/GaudiInfer-FlashNext
+cd "$base/runs/codex-mtp-git"
+model=/nvme/models/Qwen3.8-Flash-Next-FP8
+pack="$base/packs/flashnext-fp8-pp24-v8s"
+export G2E_RECIPE_CACHE="$PWD/recipe_cache"
+
+# 此步骤已有产物时可跳过。
+OPENBLAS_NUM_THREADS=1 /nvme/GaudiInfer/.venv/bin/python \
+  tools/convert_flash_next.py "$model" packs/native-mtp --stages mtp --workers 5
+cmake -S . -B build
+cmake --build build --target g2fn_cli g2fn_server g2fn_mtp_probe -j 8
+./build/g2fn_mtp_probe packs/native-mtp/mtp.g2w "$pack/stage1.g2w" 0000:03:00.0
+
+./build/g2fn_server --model-dir "$model" --stage0 "$pack/stage0.g2w" \
+  --stage1 "$pack/stage1.g2w" --ple-meta "$pack/ple_meta.json" \
+  --host 127.0.0.1 --port 18128 --max-ctx 4096 --mtp packs/native-mtp/mtp.g2w
+```
+
+HTTP 使用 `temperature: 0` 时启用候选验证。验证运行只需改变 `--mtp` 是否传入，保持目标权重、上下文上限及提示一致。如需回退，使用 `main` 的 v8s 原服务或按已保存的参数启动原可执行文件。
