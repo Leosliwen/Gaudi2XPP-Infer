@@ -225,11 +225,15 @@ double P2PChannel::rank0_submit(const Stream& stream, uint64_t local_src_va, con
     return ms;
 }
 
-P2PResult P2PChannel::rank0_collect() {
+void P2PChannel::rank0_wait(const std::atomic<uint64_t>& seq) {
     if (!pending_seq_) throw std::logic_error("P2P rank0 has no pending request");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
     uint32_t spins = 0;
-    while (mb_->done_seq.load(std::memory_order_acquire) < pending_seq_) {
+    while (seq.load(std::memory_order_acquire) < pending_seq_) {
+        if (mb_->error_flag.load(std::memory_order_acquire)) {
+            pending_seq_ = 0;
+            throw std::runtime_error(std::string("P2P Rank1 error: ") + mb_->error_msg);
+        }
         if (++spins > 50000) {
             check_worker();
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -238,6 +242,15 @@ P2PResult P2PChannel::rank0_collect() {
             ::usleep(20);
         }
     }
+}
+
+uint32_t P2PChannel::rank0_wait_verify() {
+    rank0_wait(mb_->verify_seq);
+    return mb_->verify_accepted;
+}
+
+P2PResult P2PChannel::rank0_collect() {
+    rank0_wait(mb_->done_seq);
     pending_seq_ = 0;
     if (mb_->error_flag.load(std::memory_order_acquire)) {
         throw std::runtime_error(std::string("P2P Rank1 error: ") + mb_->error_msg);
@@ -300,6 +313,11 @@ P2PRequest P2PChannel::rank1_wait_cmd() {
     }
     last_seq_ = want;
     return mb_->request;
+}
+
+void P2PChannel::rank1_signal_verify(uint32_t accepted) {
+    mb_->verify_accepted = accepted;
+    mb_->verify_seq.store(last_seq_, std::memory_order_release);
 }
 
 void P2PChannel::rank1_signal_done(P2PResult result) {

@@ -12,6 +12,7 @@
 #include "spec_conv_bf16_gaudi2.hpp"
 #include "fn_flashnext_kernels_gaudi2.hpp"
 #include "fn_v3_kernels_gaudi2.hpp"
+#include "fn_v9_mtp_kernels_gaudi2.hpp"
 
 namespace {
 template <class K>
@@ -94,6 +95,14 @@ constexpr Entry kKernels[] = {
     {&static_name<FnMoeMmeGatherWFp8Gaudi2>, &glue<FnMoeMmeGatherWFp8Gaudi2>},
     {&static_name<FnMoeMmeActFp8Gaudi2>, &glue<FnMoeMmeActFp8Gaudi2>},
     {&static_name<FnMoeMmeJoinAccGaudi2>, &glue<FnMoeMmeJoinAccGaudi2>},
+    {&static_name<FnGdnConv1dSiluTBf16Gaudi2>, &glue<FnGdnConv1dSiluTBf16Gaudi2>},
+    {&static_name<FnGdnVerifyTF32Gaudi2>, &glue<FnGdnVerifyTF32Gaudi2>},
+    {&static_name<FnGdnCommitTF32Gaudi2>, &glue<FnGdnCommitTF32Gaudi2>},
+    {&static_name<FnQsaCacheWritePoolTBf16Gaudi2>, &glue<FnQsaCacheWritePoolTBf16Gaudi2>},
+    {&static_name<FnMoeDedupTGaudi2>, &glue<FnMoeDedupTGaudi2>},
+    {&static_name<FnMoeFp8GuSiluTGaudi2>, &glue<FnMoeFp8GuSiluTGaudi2>},
+    {&static_name<FnMoeFp8DnAccTGaudi2>, &glue<FnMoeFp8DnAccTGaudi2>},
+    {&static_name<FnMoeFp8DnJoinTGaudi2>, &glue<FnMoeFp8DnJoinTGaudi2>},
 };
 constexpr uint32_t kCount = sizeof(kKernels) / sizeof(kKernels[0]);
 }  // namespace

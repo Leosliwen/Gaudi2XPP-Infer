@@ -57,7 +57,7 @@ void usage(const char* prog) {
         "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192]\n"
         "          [--prompt TEXT] [--max-tokens 128] [--temperature 0.0] [--top-p 0.95] [--top-k 20]\n"
         "          [--populate-ple] [--dump-logits PATH] [--raw-prompt]\n"
-        "          [--verify-p2p] [--serial-prefill] [--mtp PATH]\n", prog);
+        "          [--verify-p2p] [--serial-prefill] [--mtp PATH] [--mtp-k 3]\n", prog);
 }
 
 }  // namespace
@@ -95,6 +95,7 @@ int main(int argc, char** argv) try {
         else if (a == "--verify-p2p") opt.verify_p2p = true;
         else if (a == "--serial-prefill") opt.overlap_prefill = false;
         else if (a == "--mtp") opt.mtp_pack = need();
+        else if (a == "--mtp-k") opt.mtp_k = uint32_t(std::stoul(need()));
         else if (a == "--raw-prompt") raw_prompt = true;
         else if (a == "--dump-logits") dump_logits = need();
         else { usage(argv[0]); return 2; }
@@ -170,15 +171,19 @@ int main(int argc, char** argv) try {
         if (next_tok == eos0 || next_tok == eos1) break;
         double s0 = 0, p2p = 0, s1 = 0;
         if (!opt.mtp_pack.empty()) {
-            const auto decoded = engine->decode_greedy(next_tok, pos++, max_tokens - generated >= 2);
-            next_tok = decoded.next;
-            if (decoded.accepted >= 0) {
-                ++pos;
+            const uint32_t rem = (max_tokens > generated) ? uint32_t(max_tokens - generated - 1) : 0u;
+            const auto decoded = engine->decode_greedy(next_tok, pos, rem, eos0, eos1);
+            pos += 1u + decoded.accepted_count;
+            bool hit_eos = false;
+            for (uint32_t i = 0; i < decoded.accepted_count; ++i) {
+                const int32_t atok = decoded.accepted_tokens[i];
                 ++generated;
-                if (decoded.accepted == eos0 || decoded.accepted == eos1) break;
-                const auto accepted = detok.push(decoded.accepted);
-                std::fwrite(accepted.data(), 1, accepted.size(), stdout);
+                if (atok == eos0 || atok == eos1) { hit_eos = true; break; }
+                const auto piece_a = detok.push(atok);
+                std::fwrite(piece_a.data(), 1, piece_a.size(), stdout);
             }
+            if (hit_eos) { std::fflush(stdout); break; }
+            next_tok = decoded.next;
         } else {
             next_tok = engine->decode_step(next_tok, pos++, (temperature > 1e-6f) ? logits.data() : nullptr, &s0, &p2p, &s1);
         }

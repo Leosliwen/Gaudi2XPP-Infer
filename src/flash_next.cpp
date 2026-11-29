@@ -433,6 +433,28 @@ TensorId build_decode_moe_tpc(GraphBuilder& g, Ops& o, const FlashNextConfig& cf
     return o.reshape(moe_b, {1, H}, pfx + "_moe2");
 }
 
+// The expert plan shares each activated weight tile across all routed rows.
+TensorId build_verify_moe_tpc(GraphBuilder& g, Ops& o, const FlashNextConfig& cfg, uint64_t T,
+                              TensorId mlp_in, TensorId topk_idx, TensorId topk_w_f32, TensorId shared_out,
+                              TensorId w_gu0, TensorId w_gu1, TensorId s_gu, TensorId w_dn, TensorId s_dn,
+                              const std::string& pfx) {
+    const uint64_t H = cfg.hidden;
+    const uint64_t I = cfg.moe_inter;
+    const uint64_t K = cfg.top_k;
+    const auto routing = o.temp(pfx + "_routing", DType::I32, {T * K});
+    g.op("fn_moe_dedup_t_gaudi2", {topk_idx}, {routing});
+    const auto input_pairs = o.reshape(mlp_in, {T, H / 256, 128, 2}, pfx + "_pairs");
+    const auto input_lanes = o.transpose(input_pairs, {0, 1, 3, 2}, pfx + "_lanes");
+    const auto permuted = o.reshape(input_lanes, {T, H}, pfx + "_packed_input");
+    const auto act = o.temp(pfx + "_act", DType::BF16, {T, K, I});
+    g.op("fn_moe_fp8_gu_silu_t_gaudi2", {permuted, routing, w_gu0, w_gu1, s_gu}, {act});
+    const auto parts = o.temp(pfx + "_parts", DType::F32, {T, K, H});
+    g.op("fn_moe_fp8_dn_acc_t_gaudi2", {act, routing, w_dn, s_dn}, {parts});
+    const auto out = o.temp(pfx + "_moet", DType::BF16, {T, H});
+    g.op("fn_moe_fp8_dn_join_t_gaudi2", {parts, topk_w_f32, shared_out}, {out});
+    return out;
+}
+
 int64_t steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -450,9 +472,22 @@ struct MtpDraft::Impl {
     uint32_t capacity;
     uint32_t rows = 0;
     const uint64_t kv_bytes;
-    DeviceBuffer ids, cos, sin, init, q, gate, inj, k_cache, v_cache, mask, output, argmax, logits;
-    HostBuffer host_ids, host_rope, host_mask, host_argmax, host_logits;
     static constexpr uint32_t kObserveRows = 128;
+    static constexpr uint32_t kMtpWindow = 2048;
+    static constexpr uint32_t kMaxChain = kMaxMtpDraft;
+    DeviceBuffer ids, cos, sin, init, q, gate, inj, k_cache, v_cache, mask_table;
+    DeviceBuffer output, output_alt, argmax, logits;
+    DeviceBuffer chain_ids, chain_cos, chain_sin, chain_argmax;
+    struct RowStaging {
+        HostBuffer ids, rope;
+        Event consumed;
+        RowStaging(const Device& dev, uint64_t ids_bytes, uint64_t rope_bytes)
+            : ids(dev, ids_bytes), rope(dev, rope_bytes), consumed(dev) {}
+    };
+    std::array<std::unique_ptr<RowStaging>, 2> row_staging;
+    size_t next_staging = 0;
+    HostBuffer host_argmax, host_logits;
+    HostBuffer host_chain_ids, host_chain_rope, host_chain_argmax;
     std::unique_ptr<Recipe> prep;
     std::map<uint32_t, std::unique_ptr<Recipe>> observe;
     std::vector<double> inverse_freq;
@@ -497,18 +532,48 @@ struct MtpDraft::Impl {
         inj = DeviceBuffer(dev, uint64_t(cfg.hc_count) * 2);
         k_cache = DeviceBuffer(dev, capacity * kv_bytes);
         v_cache = DeviceBuffer(dev, capacity * kv_bytes);
-        mask = DeviceBuffer(dev, uint64_t(capacity) * 2);
+        mask_table = DeviceBuffer(dev, uint64_t(kMtpWindow) * kMtpWindow * sizeof(uint16_t));
         output = DeviceBuffer(dev, residual_bytes);
+        output_alt = DeviceBuffer(dev, residual_bytes);
         argmax = DeviceBuffer(dev, sizeof(int32_t));
         logits = DeviceBuffer(dev, uint64_t(cfg.vocab) * sizeof(float));
-        host_ids = HostBuffer(dev, ids.size());
-        host_rope = HostBuffer(dev, cos.size() + sin.size());
-        host_mask = HostBuffer(dev, mask.size());
+        chain_ids = DeviceBuffer(dev, 128);
+        chain_cos = DeviceBuffer(dev, kMaxChain * rope_bytes);
+        chain_sin = DeviceBuffer(dev, kMaxChain * rope_bytes);
+        chain_argmax = DeviceBuffer(dev, kMaxChain * 128);
+        for (auto& slot : row_staging) {
+            slot = std::make_unique<RowStaging>(dev, ids.size(), cos.size() + sin.size());
+        }
         host_argmax = HostBuffer(dev, argmax.size());
         host_logits = HostBuffer(dev, logits.size());
+        host_chain_ids = HostBuffer(dev, 128);
+        host_chain_rope = HostBuffer(dev, chain_cos.size() + chain_sin.size());
+        host_chain_argmax = HostBuffer(dev, chain_argmax.size());
         stream.zero(k_cache, 0, k_cache.size());
         stream.zero(v_cache, 0, v_cache.size());
+        HostBuffer masks(dev, mask_table.size());
+        auto* mask = masks.as<uint16_t>();
+        const uint16_t hidden = to_bf16(-1e9f);
+        for (uint32_t visible = 1; visible <= kMtpWindow; ++visible, mask += kMtpWindow) {
+            std::fill_n(mask, visible, uint16_t(0));
+            std::fill(mask + visible, mask + kMtpWindow, hidden);
+        }
+        stream.upload(masks, 0, mask_table, 0, mask_table.size());
         stream.synchronize();
+    }
+
+    Binding attention_mask(uint32_t next) const {
+        const uint64_t row = std::min(next, kMtpWindow) - 1;
+        return {"mask", &mask_table, row * kMtpWindow * sizeof(uint16_t)};
+    }
+
+    ~Impl() {
+        // A caller may release the draft immediately after enqueueing an observation.
+        try {
+            stream.synchronize();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[MTP] draft cleanup: %s\n", e.what());
+        }
     }
 
     Recipe& prepare_recipe(uint32_t S, bool kv_only) {
@@ -652,8 +717,11 @@ struct MtpDraft::Impl {
             b.push_back({"inject", &inj, 0});
         }
         bind_weights(recipe, b);
-        std::memcpy(host_ids.data(), tokens.data(), tokens.size_bytes());
-        auto* rope = host_rope.as<float>();
+        auto& staging = *row_staging[next_staging];
+        next_staging = (next_staging + 1) % row_staging.size();
+        if (staging.consumed.recorded()) staging.consumed.synchronize();
+        std::memcpy(staging.ids.data(), tokens.data(), tokens.size_bytes());
+        auto* rope = staging.rope.as<float>();
         const auto half = inverse_freq.size();
         const uint64_t count = tokens.size() * half;
         for (size_t row = 0; row < tokens.size(); ++row) {
@@ -664,9 +732,10 @@ struct MtpDraft::Impl {
             }
         }
         const uint64_t bytes = count * sizeof(float);
-        stream.upload(host_ids, 0, ids, 0, tokens.size_bytes());
-        stream.upload(host_rope, 0, cos, 0, bytes);
-        stream.upload(host_rope, bytes, sin, 0, bytes);
+        stream.upload(staging.ids, 0, ids, 0, tokens.size_bytes());
+        stream.upload(staging.rope, 0, cos, 0, bytes);
+        stream.upload(staging.rope, bytes, sin, 0, bytes);
+        staging.consumed.record(stream);
         recipe.enqueue(stream, b);
     }
 };
@@ -691,7 +760,6 @@ void MtpDraft::observe_rows(const DeviceBuffer& residual, uint64_t offset, std::
     for (size_t row = 0; row < tokens.size();) {
         const auto n = std::bit_floor(std::min<size_t>(Impl::kObserveRows, tokens.size() - row));
         p.prepare_rows(residual, offset + row * stride, tokens.subspan(row, n), true);
-        p.stream.synchronize();
         p.rows += uint32_t(n);
         row += n;
     }
@@ -701,19 +769,18 @@ int32_t MtpDraft::predict(const DeviceBuffer& residual, uint64_t offset, int32_t
     auto& p = *impl_;
     const auto next = p.rows + 1;
     if (next > p.capacity) throw std::out_of_range("MTP KV capacity exceeded");
-    const uint32_t cells = std::min(p.capacity, std::max(128u, std::bit_ceil(next)));
+    const bool windowed = (next > Impl::kMtpWindow);
+    const uint32_t start = windowed ? (next - Impl::kMtpWindow) : 0u;
+    const uint32_t cells = windowed ? Impl::kMtpWindow : std::min(p.capacity, std::max(128u, std::bit_ceil(next)));
     auto& r = p.finish_recipe(cells);
-    auto* mask = p.host_mask.as<uint16_t>();
-    std::fill_n(mask, next, uint16_t(0));
-    std::fill(mask + next, mask + cells, to_bf16(-1e9f));
     std::vector<Binding> b = {
-        {"query", &p.q, 0}, {"keys", &p.k_cache, 0}, {"values", &p.v_cache, 0}, {"mask", &p.mask, 0},
+        {"query", &p.q, 0}, {"keys", &p.k_cache, uint64_t(start) * p.kv_bytes},
+        {"values", &p.v_cache, uint64_t(start) * p.kv_bytes}, p.attention_mask(next),
         {"initial", &p.init, 0}, {"gate", &p.gate, 0}, {"inject", &p.inj, 0},
         {"draft_residual", &p.output, 0}, {"argmax", &p.argmax, 0}, {"logits", &p.logits, 0},
     };
     p.bind_weights(r, b);
     p.prepare_rows(residual, offset, std::span<const int32_t>(&token, 1), false);
-    p.stream.upload(p.host_mask, 0, p.mask, 0, uint64_t(cells) * 2);
     r.enqueue(p.stream, b);
     p.stream.download(p.argmax, 0, p.host_argmax, 0, p.argmax.size());
     if (logits_out) p.stream.download(p.logits, 0, p.host_logits, 0, p.logits.size());
@@ -721,6 +788,81 @@ int32_t MtpDraft::predict(const DeviceBuffer& residual, uint64_t offset, int32_t
     if (logits_out) std::memcpy(logits_out, p.host_logits.data(), p.logits.size());
     ++p.rows;
     return *p.host_argmax.as<int32_t>();
+}
+
+uint32_t MtpDraft::predict_chain(const DeviceBuffer& residual, uint64_t offset, int32_t first_token,
+                                 uint32_t k_steps, int32_t* drafts_out) {
+    auto& p = *impl_;
+    if (k_steps == 0 || p.rows >= p.capacity) return 0;
+    if (first_token < 0 || uint32_t(first_token) >= p.cfg.vocab) {
+        throw std::out_of_range("MTP chain first_token outside vocab");
+    }
+    const uint32_t steps = std::min<uint32_t>(k_steps, std::min<uint32_t>(Impl::kMaxChain, p.capacity - p.rows));
+    const uint32_t restore = p.rows;
+    const size_t half = p.inverse_freq.size();
+    const uint64_t rope_row_bytes = uint64_t(half) * sizeof(float);  // 128B aligned!
+
+    // Upload first_token + all K steps' cos/sin ONCE (uses dedicated chain staging buffers -> no sync after observe!)
+    *p.host_chain_ids.as<int32_t>() = first_token;
+    auto* rope = p.host_chain_rope.as<float>();
+    const uint64_t total_rope = uint64_t(steps) * half;
+    for (uint32_t j = 0; j < steps; ++j) {
+        for (size_t i = 0; i < half; ++i) {
+            const double ang = double(restore + j) * p.inverse_freq[i];
+            rope[j * half + i] = float(std::cos(ang));
+            rope[total_rope + j * half + i] = float(std::sin(ang));
+        }
+    }
+    p.stream.upload(p.host_chain_ids, 0, p.chain_ids, 0, sizeof(int32_t));
+    p.stream.upload(p.host_chain_rope, 0, p.chain_cos, 0, total_rope * sizeof(float));
+    p.stream.upload(p.host_chain_rope, total_rope * sizeof(float), p.chain_sin, 0, total_rope * sizeof(float));
+
+    auto& prep_r = p.prepare_recipe(1, false);
+    for (uint32_t j = 0; j < steps; ++j) {
+        const uint32_t row_j = restore + j;
+        const uint32_t next_j = row_j + 1;
+        const DeviceBuffer* res_buf = (j == 0) ? &residual : (((j - 1) & 1) ? &p.output_alt : &p.output);
+        const uint64_t res_off = (j == 0) ? offset : 0ULL;
+        const DeviceBuffer* id_buf = (j == 0) ? &p.chain_ids : &p.chain_argmax;
+        const uint64_t id_off = (j == 0) ? 0ULL : uint64_t(j - 1) * 128ULL;
+        std::vector<Binding> pb = {
+            {"residual", res_buf, res_off},
+            {"ids", id_buf, id_off},
+            {"cos", &p.chain_cos, uint64_t(j) * rope_row_bytes},
+            {"sin", &p.chain_sin, uint64_t(j) * rope_row_bytes},
+            {"key", &p.k_cache, uint64_t(row_j) * p.kv_bytes},
+            {"value", &p.v_cache, uint64_t(row_j) * p.kv_bytes},
+            {"initial", &p.init, 0}, {"query", &p.q, 0}, {"gate", &p.gate, 0}, {"inject", &p.inj, 0},
+        };
+        p.bind_weights(prep_r, pb);
+        prep_r.enqueue(p.stream, pb);
+
+        const bool windowed = (next_j > Impl::kMtpWindow);
+        const uint32_t start_j = windowed ? (next_j - Impl::kMtpWindow) : 0u;
+        const uint32_t cells_j = windowed ? Impl::kMtpWindow : std::min(p.capacity, std::max(128u, std::bit_ceil(next_j)));
+        auto& fin_r = p.finish_recipe(cells_j);
+        DeviceBuffer* out_buf = (j & 1) ? &p.output_alt : &p.output;
+        std::vector<Binding> fb = {
+            {"query", &p.q, 0},
+            {"keys", &p.k_cache, uint64_t(start_j) * p.kv_bytes},
+            {"values", &p.v_cache, uint64_t(start_j) * p.kv_bytes},
+            p.attention_mask(next_j),
+            {"initial", &p.init, 0}, {"gate", &p.gate, 0}, {"inject", &p.inj, 0},
+            {"draft_residual", out_buf, 0},
+            {"argmax", &p.chain_argmax, uint64_t(j) * 128ULL},
+            {"logits", &p.logits, 0},
+        };
+        p.bind_weights(fin_r, fb);
+        fin_r.enqueue(p.stream, fb);
+    }
+    p.stream.download(p.chain_argmax, 0, p.host_chain_argmax, 0, uint64_t(steps) * 128ULL);
+    p.stream.synchronize();
+    const auto* out_ptr = static_cast<const uint8_t*>(p.host_chain_argmax.data());
+    for (uint32_t j = 0; j < steps; ++j) {
+        drafts_out[j] = *reinterpret_cast<const int32_t*>(out_ptr + uint64_t(j) * 128ULL);
+    }
+    p.rows = restore;
+    return steps;
 }
 
 const DeviceBuffer& MtpDraft::output_residual() const { return impl_->output; }
@@ -850,7 +992,7 @@ FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const We
       host_ids_(dev, kPrefillChunk * sizeof(int32_t)),
       host_ple_emb_(dev, kPrefillChunk * cfg_.hidden * 2),
       host_logits_(dev, cfg_.vocab * sizeof(float)),
-      host_argmax_(dev, sizeof(int32_t)) {
+      host_argmax_(dev, kMaxVerifyT * sizeof(int32_t)) {
 
     const uint64_t S = kPrefillChunk;
     const uint64_t H = cfg_.hidden;
@@ -934,7 +1076,9 @@ FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const We
         HostBuffer hb(dev_, bytes);
         std::memset(hb.data(), 0, bytes);
         int32_t* ptr = hb.as<int32_t>();
-        for (uint64_t p = 0; p < npos; ++p) ptr[p * 32ULL] = int32_t(p);
+        for (uint64_t p = 0; p < npos; ++p) {
+            for (uint64_t t = 0; t < 8; ++t) ptr[p * 32ULL + t] = int32_t(std::min(p + t, npos - 1));
+        }
         stream_.upload(hb, 0, pos_table_dev_, 0, bytes);
         stream_.synchronize();
     }
@@ -955,7 +1099,7 @@ FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const We
 
     if (cfg_.stage == 1) {
         logits_dev_ = DeviceBuffer(dev_, uint64_t(cfg_.vocab) * sizeof(float));
-        argmax_dev_ = DeviceBuffer(dev_, sizeof(int32_t));
+        argmax_dev_ = DeviceBuffer(dev_, kMaxVerifyT * sizeof(int32_t));
     }
 
     // RoPE tables [rope_rows_, 32] F32
@@ -1036,6 +1180,10 @@ FlashNextStage::FlashNextStage(const Device& dev, const Stream& stream, const We
             gdn_ssm_.emplace_back(dev_, ssm_bytes);
             gdn_ssm_alt_.emplace_back(dev_, ssm_bytes);
             gdn_ssm_side_.push_back(0);
+            gdn_ver_qkv_.emplace_back(dev_, uint64_t(kMaxVerifyT) * cfg_.conv_dim() * 2ULL);
+            gdn_ver_decay_.emplace_back(dev_, uint64_t(kMaxVerifyT) * cfg_.lin_v_heads * sizeof(float));
+            gdn_ver_beta_.emplace_back(dev_, uint64_t(kMaxVerifyT) * cfg_.lin_v_heads * 2ULL);
+            gdn_ver_conv_pad_.emplace_back(dev_, uint64_t(kMaxVerifyT + cfg_.conv_kernel - 1) * cfg_.conv_dim() * 2ULL);
         }
     }
 
@@ -2786,6 +2934,819 @@ Recipe& FlashNextStage::get_stage1_head_r() {
     return *stage1_head_r_;
 }
 
+// ============================================================================
+// V9: Dedicated T-token (T in [2..4]) MTP Speculative Verification & Commit
+// ============================================================================
+Recipe& FlashNextStage::get_embed_verify_r(uint32_t T) {
+    const uint32_t ti = T - 2;
+    auto& slot = embed_ver_r_[ti];
+    if (slot) return *slot;
+    GraphBuilder g(dev_);
+    Ops o(g);
+    const auto ids = g.input("ids", DType::I32, {T});
+    const auto tbl = g.input("embed_tokens", DType::BF16, {cfg_.vocab, cfg_.hidden});
+    const auto emb = o.gather_rows(tbl, ids, "emb");
+    std::vector<TensorId> reps(cfg_.hc_count, emb);
+    emit_out(g, "hyper_out", o.concat(reps, 1, "hrep"));
+    slot = g.compile("fn9_embed_v" + std::to_string(T));
+    return *slot;
+}
+
+Recipe& FlashNextStage::get_ple_verify_r(uint32_t T) {
+    const uint32_t ti = T - 2;
+    auto& slot = ple_ver_r_[ti];
+    if (slot) return *slot;
+    const uint64_t H = cfg_.hidden;
+    const uint64_t C = cfg_.hc_count;
+    const uint64_t HCH = cfg_.hc_hidden();
+    const uint64_t SL = cfg_.ple_conv_state_len();
+    GraphBuilder g(dev_);
+    Ops o(g);
+    const auto hyper_in = g.input("hyper_in", DType::BF16, {T, HCH});
+    const auto ple_emb = g.input("ple_emb", DType::BF16, {T, H});
+    const auto conv_in = g.input("conv_in", DType::BF16, {SL, HCH});
+    const auto key_w = g.input("key_proj", DType::BF16, {HCH, H});
+    const auto val_w = g.input("value_proj", DType::BF16, {H, H});
+    const auto nk_w = g.input("norm_key", DType::BF16, {HCH});
+    const auto nq_w = g.input("norm_query", DType::BF16, {HCH});
+    const auto nc_w = g.input("norm_conv", DType::BF16, {HCH});
+    const auto cw = g.input("conv1d", DType::BF16, {4, HCH});
+
+    const auto key = o.reshape(o.group_rms_norm(o.linear_bf16(ple_emb, key_w, "kp"), nk_w, H, cfg_.eps, true, "nk"),
+                               {T, C, H}, "k3");
+    const auto val = o.reshape(o.linear_bf16(ple_emb, val_w, "vp"), {T, 1, H}, "v3");
+    const auto qry = o.reshape(o.group_rms_norm(hyper_in, nq_w, H, cfg_.eps, true, "nq"), {T, C, H}, "q3");
+
+    const auto dot = o.reduce("sum", o.mul(o.cast(key, DType::F32, "kf"), o.cast(qry, DType::F32, "qf"), "kq"), 2, "dot");
+    const auto g_raw = o.mul(dot, o.constant(1.0f / std::sqrt(float(H)), {1}, "invs", DType::F32), "gr");
+    const auto g_abs = o.unary("abs", g_raw, "ga");
+    const auto g_mag = o.unary("sqrt", o.maximum(g_abs, o.constant(1e-6f, {1}, "eps6", DType::F32), "gc"), "gm");
+    const auto g_sgn = o.div(g_raw, o.maximum(g_abs, o.constant(1e-30f, {1}, "eps30", DType::F32), "gden"), "gsgn");
+    const auto gate = o.cast(o.sigmoid(o.mul(g_mag, g_sgn, "gmul"), "gsig"), DType::BF16, "gb");
+
+    const auto gv = o.reshape(o.mul(gate, val, "gv3"), {T, HCH}, "gv");
+    const auto gv_norm = o.group_rms_norm(gv, nc_w, H, cfg_.eps, true, "gvn");
+
+    const auto pad = o.concat({conv_in, gv_norm}, 0, "pad");
+    emit_out(g, "conv_pad", pad);
+    const auto wt = o.split(cw, 0, {1, 1, 1, 1}, "cw");
+    TensorId acc = o.mul(o.slice(pad, 0, 0, T, "t0"), wt[0], "m0");
+    acc = o.add(acc, o.mul(o.slice(pad, 0, 3, T + 3, "t1"), wt[1], "m1"), "a1");
+    acc = o.add(acc, o.mul(o.slice(pad, 0, 6, T + 6, "t2"), wt[2], "m2"), "a2");
+    acc = o.add(acc, o.mul(o.slice(pad, 0, 9, T + 9, "t3"), wt[3], "m3"), "a3");
+    const auto ple_out = o.add(gv, o.silu(acc, "csilu"), "pout");
+    emit_out(g, "hyper_out", o.add(hyper_in, ple_out, "hout"));
+
+    slot = g.compile("fn9_ple_v" + std::to_string(T));
+    return *slot;
+}
+
+Recipe& FlashNextStage::get_gdn_verify_full_r(uint32_t T) {
+    const uint32_t ti = T - 2;
+    auto& slot = gdn_ver_full_r_[ti];
+    if (slot) return *slot;
+    const uint64_t H = cfg_.hidden;
+    const uint64_t HCH = cfg_.hc_hidden();
+    const uint64_t HV = cfg_.lin_v_heads, DK = cfg_.lin_k_dim, DV = cfg_.lin_v_dim;
+    const uint64_t CD = cfg_.conv_dim();
+    const uint64_t VD = HV * DV;
+    const uint64_t I = cfg_.moe_inter;
+    const uint64_t E0 = cfg_.num_experts / 2;
+    const uint64_t E1 = cfg_.num_experts - E0;
+
+    GraphBuilder g(dev_);
+    Ops o(g);
+
+    const auto hyper_in = g.input("hyper_in", DType::BF16, {T, HCH});
+    const auto conv_in = g.input("conv_in", DType::BF16, {3, CD});
+    const auto ssm_in = g.input("ssm_in", DType::F32, {1, HV, DV, DK});
+    const auto conv_pad = g.input("conv_pad", DType::BF16, {T + 3, CD});
+    const auto ssm_out = g.input("ssm_out", DType::F32, {1, HV, DV, DK});
+
+    const auto ahc_n = g.input("ahc.norm", DType::BF16, {HCH});
+    const auto conv_w = g.input("gdn.conv", DType::BF16, {4, CD});
+    const auto a_log = g.input("gdn.a_log", DType::F32, {HV});
+    const auto dt_bias = g.input("gdn.dt_bias", DType::F32, {HV});
+    const auto gdn_nw = g.input("gdn.norm", DType::BF16, {DV});
+    const auto mhc_n = g.input("mhc.norm", DType::BF16, {HCH});
+    const auto gate_w = g.input("moe.gate", DType::BF16, {cfg_.num_experts, H});
+    const auto sh_g_w = g.input("moe.sh_gate", DType::BF16, {1, H});
+    const auto w_gu0 = g.input("moe.gu.w0", DType::F8, {E0, 2 * I, H});
+    const auto w_gu1 = g.input("moe.gu.w1", DType::F8, {E1, 2 * I, H});
+    const auto s_gu = g.input("moe.gu.s", DType::F32, {cfg_.num_experts, 2 * I});
+    const auto w_dn = g.input("moe.dn.w", DType::F8, {cfg_.num_experts, H, I});
+    const auto s_dn = g.input("moe.dn.s", DType::F32, {cfg_.num_experts, H});
+
+    HcPreOut ahc;
+    TensorId qkv_raw, z, b_f32, a_f32;
+    if (cfg_.dense_fp8) {
+        if (cfg_.dense_fp8_selective) {
+            const auto ahc_di = g.input("ahc.down_inj", DType::BF16, {cfg_.hc_lowrank + cfg_.hc_count, HCH});
+            const auto ahc_u = g.input("ahc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+            ahc = build_gated_residual_pre_bf16_fused(o, cfg_, T, hyper_in, ahc_n, ahc_di, ahc_u, "ahc");
+        } else {
+            const auto ahc_dw = g.input("ahc.down_inj.w", DType::F8, {cfg_.hc_lowrank + cfg_.hc_count, HCH});
+            const auto ahc_ds = g.input("ahc.down_inj.s", DType::F32, {cfg_.hc_lowrank + cfg_.hc_count});
+            const auto ahc_uw = g.input("ahc.up.w", DType::F8, {HCH, cfg_.hc_lowrank});
+            const auto ahc_us = g.input("ahc.up.s", DType::F32, {HCH});
+            ahc = build_gated_residual_pre_fp8(o, cfg_, T, hyper_in, ahc_n, ahc_dw, ahc_ds, ahc_uw, ahc_us, true, "ahc");
+        }
+        const auto qkvzba_w = g.input("gdn.qkvzba.w", DType::F8, {CD + VD + 2 * HV, H});
+        const auto qkvzba_s = g.input("gdn.qkvzba.s", DType::F32, {CD + VD + 2 * HV});
+        auto [mx_f8, mx_s] = quantize_row_fast(g, o, ahc.mixed, "mxq");
+        const auto qkvzba = fp8_gemm_fast(g, o, mx_f8, mx_s, qkvzba_w, qkvzba_s, "qkvzba");
+        const auto sp = o.split(qkvzba, 1, {CD, VD, HV, HV}, "qkvzba_sp");
+        qkv_raw = sp[0]; z = sp[1];
+        b_f32 = o.cast(sp[2], DType::F32, "bf");
+        a_f32 = o.cast(sp[3], DType::F32, "af");
+    } else {
+        const auto ahc_d = g.input("ahc.down", DType::BF16, {cfg_.hc_lowrank, HCH});
+        const auto ahc_u = g.input("ahc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto ahc_i = g.input("ahc.inj", DType::BF16, {cfg_.hc_count, HCH});
+        const auto qkvz_w = g.input("gdn.qkvz", DType::BF16, {CD + VD, H});
+        const auto ba_w = g.input("gdn.ba", DType::BF16, {2 * HV, H});
+        ahc = build_gated_residual_pre(o, cfg_, T, hyper_in, ahc_n, ahc_d, ahc_u, ahc_i, true, "ahc");
+        const auto qkvz = o.linear_bf16(ahc.mixed, qkvz_w, "qkvz");
+        const auto qkv_sp = o.split(qkvz, 1, {CD, VD}, "qkvz_sp");
+        qkv_raw = qkv_sp[0]; z = qkv_sp[1];
+        const auto ba = o.linear_bf16(ahc.mixed, ba_w, "ba");
+        const auto ba_sp = o.split(ba, 1, {HV, HV}, "ba_sp");
+        b_f32 = o.cast(ba_sp[0], DType::F32, "bf");
+        a_f32 = o.cast(ba_sp[1], DType::F32, "af");
+    }
+
+    const auto qkv_act = o.temp("qkv_act", DType::BF16, {T, CD});
+    g.op("fn_gdn_conv1d_silu_t_bf16_gaudi2", {conv_in, qkv_raw, conv_w}, {qkv_act, conv_pad});
+    emit_out(g, "qkv_stash", qkv_act);
+
+    auto beta_f32 = o.sigmoid(b_f32, "beta");
+    const auto neg_a = o.mul(o.constant(-1.0f, {1}, "m1", DType::F32), o.unary("exp", a_log, "ea"), "na");
+    auto g_log = o.mul(neg_a, o.unary("softplus", o.add(a_f32, dt_bias, "adt"), "sp"), "glog");
+    const auto decay = o.unary("exp", g_log, "dec");
+    const auto beta_b = o.cast(beta_f32, DType::BF16, "betab");
+    emit_out(g, "decay_stash", decay);
+    emit_out(g, "beta_stash", beta_b);
+
+    const auto core_b = o.temp("core_b", DType::BF16, {T, HV, DV});
+    g.op("fn_gdn_verify_t_f32_gaudi2", {ssm_in, qkv_act, decay, beta_b}, {ssm_out, core_b});
+
+    TensorId gdn_out;
+    const auto gated2 = o.temp("gated2", DType::BF16, {T * HV, DV});
+    g.op("fn_gdn_norm_gate_bf16_gaudi2",
+         {o.reshape(core_b, {T * HV, DV}, "core2"), gdn_nw, o.reshape(z, {T * HV, DV}, "z2")}, {gated2});
+    if (cfg_.dense_fp8) {
+        const auto gdn_ow = g.input("gdn.out.w", DType::F8, {H, VD});
+        const auto gdn_os = g.input("gdn.out.s", DType::F32, {H});
+        auto [gd_f8, gd_s] = quantize_row_fast(g, o, o.reshape(gated2, {T, VD}, "gated"), "gdq");
+        gdn_out = fp8_gemm_fast(g, o, gd_f8, gd_s, gdn_ow, gdn_os, "gout");
+    } else {
+        const auto gdn_ow = g.input("gdn.out", DType::BF16, {H, VD});
+        gdn_out = o.linear_bf16(o.reshape(gated2, {T, VD}, "gated"), gdn_ow, "gout");
+    }
+
+    const auto hyper_mid = build_gated_residual_inject(o, cfg_, T, hyper_in, gdn_out, ahc.inj_w, "ainj");
+    HcPreOut mhc;
+    RouterSharedOut rs;
+    if (cfg_.dense_fp8_selective) {
+        const auto mhc_di = g.input("mhc.down_inj", DType::BF16, {cfg_.hc_lowrank + cfg_.hc_count, HCH});
+        const auto mhc_u = g.input("mhc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto sh_gu_w = g.input("moe.sh_gu", DType::BF16, {2 * cfg_.sh_inter, H});
+        const auto sh_dn_w = g.input("moe.sh_dn", DType::BF16, {H, cfg_.sh_inter});
+        mhc = build_gated_residual_pre_bf16_fused(o, cfg_, T, hyper_mid, mhc_n, mhc_di, mhc_u, "mhc");
+        rs = build_router_and_shared_nodes(o, cfg_, T, mhc.mixed, gate_w, sh_gu_w, sh_dn_w, sh_g_w, "moe");
+    } else if (cfg_.dense_fp8) {
+        const auto mhc_dw = g.input("mhc.down_inj.w", DType::F8, {cfg_.hc_lowrank + cfg_.hc_count, HCH});
+        const auto mhc_ds = g.input("mhc.down_inj.s", DType::F32, {cfg_.hc_lowrank + cfg_.hc_count});
+        const auto mhc_uw = g.input("mhc.up.w", DType::F8, {HCH, cfg_.hc_lowrank});
+        const auto mhc_us = g.input("mhc.up.s", DType::F32, {HCH});
+        const auto sh_gu_w = g.input("moe.sh_gu.w", DType::F8, {2 * cfg_.sh_inter, H});
+        const auto sh_gu_s = g.input("moe.sh_gu.s", DType::F32, {2 * cfg_.sh_inter});
+        const auto sh_dn_w = g.input("moe.sh_dn.w", DType::F8, {H, cfg_.sh_inter});
+        const auto sh_dn_s = g.input("moe.sh_dn.s", DType::F32, {H});
+        mhc = build_gated_residual_pre_fp8(o, cfg_, T, hyper_mid, mhc_n, mhc_dw, mhc_ds, mhc_uw, mhc_us, true, "mhc");
+        rs = build_router_and_shared_nodes_fp8(o, cfg_, T, mhc.mixed, gate_w,
+                                               sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, sh_g_w, "moe");
+    } else {
+        const auto mhc_d = g.input("mhc.down", DType::BF16, {cfg_.hc_lowrank, HCH});
+        const auto mhc_u = g.input("mhc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto mhc_i = g.input("mhc.inj", DType::BF16, {cfg_.hc_count, HCH});
+        const auto sh_gu_w = g.input("moe.sh_gu", DType::BF16, {2 * cfg_.sh_inter, H});
+        const auto sh_dn_w = g.input("moe.sh_dn", DType::BF16, {H, cfg_.sh_inter});
+        mhc = build_gated_residual_pre(o, cfg_, T, hyper_mid, mhc_n, mhc_d, mhc_u, mhc_i, true, "mhc");
+        rs = build_router_and_shared_nodes(o, cfg_, T, mhc.mixed, gate_w, sh_gu_w, sh_dn_w, sh_g_w, "moe");
+    }
+
+    const auto moe_out = build_verify_moe_tpc(g, o, cfg_, T, mhc.mixed, rs.topk_idx, rs.topk_w_f32, rs.shared_out,
+                                              w_gu0, w_gu1, s_gu, w_dn, s_dn, "moe");
+    emit_out(g, "hyper_out", build_gated_residual_inject(o, cfg_, T, hyper_mid, moe_out, mhc.inj_w, "minj"));
+    const std::string tag = cfg_.dense_fp8_selective ? "fn9s_gdn_ver_" : (cfg_.dense_fp8 ? "fn9f_gdn_ver_" : "fn9b_gdn_ver_");
+    slot = g.compile(tag + std::to_string(T));
+    return *slot;
+}
+
+Recipe& FlashNextStage::get_gdn_commit_t_r(uint32_t T) {
+    const uint32_t ti = T - 2;
+    auto& slot = gdn_commit_t_r_[ti];
+    if (slot) return *slot;
+    const uint64_t HV = cfg_.lin_v_heads, DK = cfg_.lin_k_dim, DV = cfg_.lin_v_dim;
+    const uint64_t CD = cfg_.conv_dim();
+    GraphBuilder g(dev_);
+    const auto ssm_in = g.input("ssm_in", DType::F32, {1, HV, DV, DK});
+    const auto qkv_act = g.input("qkv_act", DType::BF16, {T, CD});
+    const auto decay = g.input("decay", DType::F32, {T, HV});
+    const auto beta = g.input("beta", DType::BF16, {T, HV});
+    const auto n_acc = g.input("n_acc", DType::I32, {1});
+    const auto ssm_out = g.input("ssm_out", DType::F32, {1, HV, DV, DK});
+    g.op("fn_gdn_commit_t_f32_gaudi2", {ssm_in, qkv_act, decay, beta, n_acc}, {ssm_out});
+    slot = g.compile("fn9_gdn_commit_" + std::to_string(T));
+    return *slot;
+}
+
+Recipe& FlashNextStage::get_qsa_verify_full_r(uint32_t T, int mode_idx) {
+    const uint32_t ti = T - 2;
+    auto& slot = qsa_ver_full_r_[ti][mode_idx];
+    if (slot) return *slot;
+
+    const uint64_t H = cfg_.hidden;
+    const uint64_t C = cfg_.hc_count;
+    const uint64_t HCH = cfg_.hc_hidden();
+    const uint64_t NH = cfg_.heads, NKV = cfg_.kv_heads, HD = cfg_.head_dim, RD = cfg_.rotary_dim;
+    const uint64_t G = NH / NKV;
+    const uint64_t INH = cfg_.idx_heads, IHD = cfg_.idx_head_dim;
+    const uint32_t top_k_blk = cfg_.idx_budget / cfg_.idx_compress;
+    const uint64_t QD = NH * HD;
+    const uint64_t I = cfg_.moe_inter;
+    const uint64_t E0 = cfg_.num_experts / 2;
+    const uint64_t E1 = cfg_.num_experts - E0;
+    const uint64_t qkvi_rows = NH * HD * 2 + 2 * NKV * HD + (INH + 1) * IHD;
+
+    const bool is_sparse = (mode_idx >= 3);
+    const uint64_t KV_dense = !is_sparse ? kv_bucket_size(mode_idx) : 0;
+    const uint64_t mask_stride = (!is_sparse && mode_idx == 2) ? kQsaMaskStride2 : KV_dense;
+    const uint64_t B_sparse = is_sparse ? qsa_blk_bucket_size(mode_idx - 3) : 0;
+
+    GraphBuilder g(dev_);
+    Ops o(g);
+
+    const auto hyper_in = g.input("hyper_in", DType::BF16, {T, HCH});
+    const auto cos_tab = g.input("cos_tab", DType::F32, {rope_rows_, RD / 2});
+    const auto sin_tab = g.input("sin_tab", DType::F32, {rope_rows_, RD / 2});
+    const auto cur_pos_t = g.input("cur_pos", DType::I32, {T});
+    const auto cur_pos = o.slice(cur_pos_t, 0, 0, 1, "pos0");
+    const auto cos_row = o.gather_rows(cos_tab, cur_pos_t, "qvf_cos");
+    const auto sin_row = o.gather_rows(sin_tab, cur_pos_t, "qvf_sin");
+    const TensorId qsa_mask_raw = !is_sparse ? g.input("qsa_mask", DType::F32, {T, mask_stride}) : kNoTensor;
+
+    const auto ahc_n = g.input("ahc.norm", DType::BF16, {HCH});
+    const auto qn_w = g.input("attn.qn", DType::BF16, {HD});
+    const auto kn_w = g.input("attn.kn", DType::BF16, {HD});
+    const auto iqn_w = g.input("idx.qn", DType::BF16, {IHD});
+    const auto k_ln_w = g.input("k_ln_w", DType::F32, {IHD});
+    const uint64_t rows = dynamic_ ? 4 * (is_sparse ? B_sparse : qsa_blk_bucket_size(0)) : kv_rows_;
+    const auto kc = g.input("k_cache", DType::BF16, {is_sparse ? rows : KV_dense, NKV, HD});
+    const auto vc = g.input("v_cache", DType::BF16, {is_sparse ? rows : KV_dense, NKV, HD});
+    const auto ikc = g.input("ik_cache", DType::BF16, {rows, IHD});
+    const auto blkc = g.input("blk_k", DType::BF16, {is_sparse ? B_sparse : rows / 4, IHD});
+
+    HcPreOut ahc;
+    TensorId qg_raw, k_raw, v_raw, iq_raw, ik_raw;
+    if (cfg_.dense_fp8) {
+        if (cfg_.dense_fp8_selective) {
+            const auto ahc_di = g.input("ahc.down_inj", DType::BF16, {cfg_.hc_lowrank + C, HCH});
+            const auto ahc_u = g.input("ahc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+            ahc = build_gated_residual_pre_bf16_fused(o, cfg_, T, hyper_in, ahc_n, ahc_di, ahc_u, "ahc");
+        } else {
+            const auto ahc_dw = g.input("ahc.down_inj.w", DType::F8, {cfg_.hc_lowrank + C, HCH});
+            const auto ahc_ds = g.input("ahc.down_inj.s", DType::F32, {cfg_.hc_lowrank + C});
+            const auto ahc_uw = g.input("ahc.up.w", DType::F8, {HCH, cfg_.hc_lowrank});
+            const auto ahc_us = g.input("ahc.up.s", DType::F32, {HCH});
+            ahc = build_gated_residual_pre_fp8(o, cfg_, T, hyper_in, ahc_n, ahc_dw, ahc_ds, ahc_uw, ahc_us, true, "ahc");
+        }
+        const auto qkvi_w = g.input("attn.qkv_idx.w", DType::F8, {qkvi_rows, H});
+        const auto qkvi_s = g.input("attn.qkv_idx.s", DType::F32, {qkvi_rows});
+        auto [mx_f8, mx_s] = quantize_row_fast(g, o, ahc.mixed, "mxq");
+        const auto qkvi = fp8_gemm_fast(g, o, mx_f8, mx_s, qkvi_w, qkvi_s, "qkvi");
+        const auto sp = o.split(qkvi, 1, {NH * HD * 2, NKV * HD, NKV * HD, INH * IHD, IHD}, "qsp");
+        qg_raw = sp[0]; k_raw = sp[1]; v_raw = sp[2]; iq_raw = sp[3]; ik_raw = sp[4];
+    } else {
+        const auto ahc_d = g.input("ahc.down", DType::BF16, {cfg_.hc_lowrank, HCH});
+        const auto ahc_u = g.input("ahc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto ahc_i = g.input("ahc.inj", DType::BF16, {C, HCH});
+        const auto qkv_w = g.input("attn.qkv", DType::BF16, {NH * HD * 2 + 2 * NKV * HD, H});
+        const auto iqk_w = g.input("idx.qk", DType::BF16, {(INH + 1) * IHD, H});
+        ahc = build_gated_residual_pre(o, cfg_, T, hyper_in, ahc_n, ahc_d, ahc_u, ahc_i, true, "ahc");
+        const auto qkv = o.linear_bf16(ahc.mixed, qkv_w, "qkv");
+        const auto sp = o.split(qkv, 1, {NH * HD * 2, NKV * HD, NKV * HD}, "qsp");
+        qg_raw = sp[0]; k_raw = sp[1]; v_raw = sp[2];
+        const auto iqk = o.linear_bf16(ahc.mixed, iqk_w, "iqk");
+        const auto isp = o.split(iqk, 1, {INH * IHD, IHD}, "isp");
+        iq_raw = isp[0]; ik_raw = isp[1];
+    }
+
+    const auto qg = o.split(o.reshape(qg_raw, {T, NH, HD * 2}, "qg3"), 2, {HD, HD}, "qgsp");
+    const auto q_n = o.rms_norm(qg[0], qn_w, cfg_.eps, true, "qn");
+    const auto k_n = o.rms_norm(o.reshape(k_raw, {T, NKV, HD}, "k3"), kn_w, cfg_.eps, true, "kn");
+    const auto v_3 = o.reshape(v_raw, {T, NKV, HD}, "v3");
+    const auto q_rot = build_partial_rope(o, T, NH, HD, RD, q_n, cos_row, sin_row, "rq");
+    const auto k_rot = build_partial_rope(o, T, NKV, HD, RD, k_n, cos_row, sin_row, "rk");
+    const auto gate = o.reshape(qg[1], {T, QD}, "gf");
+    const auto iq_n = o.rms_norm(o.reshape(iq_raw, {T, INH, IHD}, "iq3"), iqn_w, cfg_.eps, true, "iqn");
+    const auto iq_rot = build_partial_rope(o, T, INH, IHD, RD, iq_n, cos_row, sin_row, "riq");
+
+    const auto q_sync = o.temp("qsync", DType::BF16, {T, NH, HD});
+    const auto iq_sync = o.temp("iqsync", DType::BF16, {T, INH, IHD});
+    g.op("fn_qsa_cache_write_pool_t_bf16_gaudi2",
+         {q_rot, iq_rot, k_rot, v_3, ik_raw, k_ln_w, cos_tab, sin_tab, cur_pos, kc, vc, ikc, blkc},
+         {q_sync, iq_sync});
+
+    TensorId attn_out = kNoTensor;
+    if (!is_sparse) {
+        const auto qsa_mask = (mask_stride != KV_dense) ? o.slice(qsa_mask_raw, 1, 0, KV_dense, "msl") : qsa_mask_raw;
+        const auto q4 = o.transpose(o.reshape(q_sync, {T, NKV, G, HD}, "q4r"), {1, 0, 2, 3}, "q4t");
+        const auto q2 = o.reshape(q4, {NKV, T * G, HD}, "q2");
+        const auto k2 = o.transpose(kc, {1, 0, 2}, "k2");
+        const auto v2 = o.transpose(vc, {1, 0, 2}, "v2");
+        const auto scores = o.mul(o.batch_gemm(q2, k2, "qk", false, true, DType::F32),
+                                  o.constant(1.0f / std::sqrt(float(HD)), {1}, "sc", DType::F32), "qks");
+        const auto sc4 = o.add(o.reshape(scores, {NKV, T, G, KV_dense}, "sc4"),
+                               o.reshape(qsa_mask, {1, T, 1, KV_dense}, "m4"), "scm");
+        const auto probs = o.reshape(o.cast(o.softmax(sc4, "sm"), DType::BF16, "smb"), {NKV, T * G, KV_dense}, "pr");
+        const auto av4 = o.reshape(o.batch_gemm(probs, v2, "av", false, false, DType::BF16), {NKV, T, G, HD}, "av4");
+        attn_out = o.reshape(o.transpose(av4, {1, 0, 2, 3}, "avt"), {T, QD}, "aout");
+    } else {
+        auto [top_vals, top_ids] = build_qsa_block_topk(g, o, iq_sync, blkc, cur_pos, T, B_sparse, INH, IHD, top_k_blk, "vidx");
+        const auto k_sel = o.temp("ksel", DType::BF16, {T * NKV, 2052, HD});
+        const auto v_sel = o.temp("vsel", DType::BF16, {T * NKV, 2052, HD});
+        const auto mask_sel = o.temp("msel", DType::F32, {T, 2052});
+        g.op("fn_qsa_gather_blocks_bf16_gaudi2", {kc, vc, top_ids, top_vals, cur_pos}, {k_sel, v_sel, mask_sel});
+        attn_out = build_sparse_attn_from_gathered(o, q_sync, k_sel, v_sel, mask_sel, T, 2052, NH, NKV, HD, "vsa");
+    }
+
+    const auto gated = o.mul(attn_out, o.sigmoid(gate, "gs"), "ag");
+    TensorId proj;
+    if (cfg_.dense_fp8) {
+        const auto o_w = g.input("attn.o.w", DType::F8, {H, QD});
+        const auto o_s = g.input("attn.o.s", DType::F32, {H});
+        auto [g_f8, g_s] = quantize_row_fast(g, o, gated, "oq");
+        proj = fp8_gemm_fast(g, o, g_f8, g_s, o_w, o_s, "op");
+    } else {
+        const auto o_w = g.input("attn.o", DType::BF16, {H, QD});
+        proj = o.linear_bf16(gated, o_w, "op");
+    }
+
+    const auto hyper_mid = build_gated_residual_inject(o, cfg_, T, hyper_in, proj, ahc.inj_w, "ainj");
+    const auto mhc_n = g.input("mhc.norm", DType::BF16, {HCH});
+    const auto gate_w = g.input("moe.gate", DType::BF16, {cfg_.num_experts, H});
+    const auto sh_g_w = g.input("moe.sh_gate", DType::BF16, {1, H});
+    const auto w_gu0 = g.input("moe.gu.w0", DType::F8, {E0, 2 * I, H});
+    const auto w_gu1 = g.input("moe.gu.w1", DType::F8, {E1, 2 * I, H});
+    const auto s_gu = g.input("moe.gu.s", DType::F32, {cfg_.num_experts, 2 * I});
+    const auto w_dn = g.input("moe.dn.w", DType::F8, {cfg_.num_experts, H, I});
+    const auto s_dn = g.input("moe.dn.s", DType::F32, {cfg_.num_experts, H});
+
+    HcPreOut mhc;
+    RouterSharedOut rs;
+    if (cfg_.dense_fp8_selective) {
+        const auto mhc_di = g.input("mhc.down_inj", DType::BF16, {cfg_.hc_lowrank + C, HCH});
+        const auto mhc_u = g.input("mhc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto sh_gu_w = g.input("moe.sh_gu", DType::BF16, {2 * cfg_.sh_inter, H});
+        const auto sh_dn_w = g.input("moe.sh_dn", DType::BF16, {H, cfg_.sh_inter});
+        mhc = build_gated_residual_pre_bf16_fused(o, cfg_, T, hyper_mid, mhc_n, mhc_di, mhc_u, "mhc");
+        rs = build_router_and_shared_nodes(o, cfg_, T, mhc.mixed, gate_w, sh_gu_w, sh_dn_w, sh_g_w, "moe");
+    } else if (cfg_.dense_fp8) {
+        const auto mhc_dw = g.input("mhc.down_inj.w", DType::F8, {cfg_.hc_lowrank + C, HCH});
+        const auto mhc_ds = g.input("mhc.down_inj.s", DType::F32, {cfg_.hc_lowrank + C});
+        const auto mhc_uw = g.input("mhc.up.w", DType::F8, {HCH, cfg_.hc_lowrank});
+        const auto mhc_us = g.input("mhc.up.s", DType::F32, {HCH});
+        const auto sh_gu_w = g.input("moe.sh_gu.w", DType::F8, {2 * cfg_.sh_inter, H});
+        const auto sh_gu_s = g.input("moe.sh_gu.s", DType::F32, {2 * cfg_.sh_inter});
+        const auto sh_dn_w = g.input("moe.sh_dn.w", DType::F8, {H, cfg_.sh_inter});
+        const auto sh_dn_s = g.input("moe.sh_dn.s", DType::F32, {H});
+        mhc = build_gated_residual_pre_fp8(o, cfg_, T, hyper_mid, mhc_n, mhc_dw, mhc_ds, mhc_uw, mhc_us, true, "mhc");
+        rs = build_router_and_shared_nodes_fp8(o, cfg_, T, mhc.mixed, gate_w,
+                                               sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, sh_g_w, "moe");
+    } else {
+        const auto mhc_d = g.input("mhc.down", DType::BF16, {cfg_.hc_lowrank, HCH});
+        const auto mhc_u = g.input("mhc.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto mhc_i = g.input("mhc.inj", DType::BF16, {C, HCH});
+        const auto sh_gu_w = g.input("moe.sh_gu", DType::BF16, {2 * cfg_.sh_inter, H});
+        const auto sh_dn_w = g.input("moe.sh_dn", DType::BF16, {H, cfg_.sh_inter});
+        mhc = build_gated_residual_pre(o, cfg_, T, hyper_mid, mhc_n, mhc_d, mhc_u, mhc_i, true, "mhc");
+        rs = build_router_and_shared_nodes(o, cfg_, T, mhc.mixed, gate_w, sh_gu_w, sh_dn_w, sh_g_w, "moe");
+    }
+
+    const auto moe_out = build_verify_moe_tpc(g, o, cfg_, T, mhc.mixed, rs.topk_idx, rs.topk_w_f32, rs.shared_out,
+                                              w_gu0, w_gu1, s_gu, w_dn, s_dn, "moe");
+    emit_out(g, "hyper_out", build_gated_residual_inject(o, cfg_, T, hyper_mid, moe_out, mhc.inj_w, "minj"));
+    const std::string tag = cfg_.dense_fp8_selective ? "fn9s_qsa_ver_" : (cfg_.dense_fp8 ? "fn9f_qsa_ver_" : "fn9b_qsa_ver_");
+    slot = g.compile(tag + std::to_string(T) + "_m" + std::to_string(mode_idx) + (dynamic_ ? "_d" : ""));
+    return *slot;
+}
+
+Recipe& FlashNextStage::get_stage1_head_verify_r(uint32_t T) {
+    const uint32_t ti = T - 2;
+    auto& slot = stage1_head_ver_r_[ti];
+    if (slot) return *slot;
+    const uint64_t H = cfg_.hidden;
+    const uint64_t HCH = cfg_.hc_hidden();
+    GraphBuilder g(dev_);
+    Ops o(g);
+    const auto hyper_in = g.input("hyper_in", DType::BF16, {T, HCH});
+    const auto mn = g.input("hc_mixer.norm", DType::BF16, {HCH});
+    TensorId logits;
+    if (cfg_.dense_fp8_selective) {
+        const auto md = g.input("hc_mixer.down", DType::BF16, {cfg_.hc_lowrank, HCH});
+        const auto mu = g.input("hc_mixer.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto lm_w = g.input("lm_head.w", DType::F8, {cfg_.vocab, H});
+        const auto lm_s = g.input("lm_head.s", DType::F32, {cfg_.vocab});
+        const auto h = build_gated_residual_pre(o, cfg_, T, hyper_in, mn, md, mu, kNoTensor, false, "hcm").mixed;
+        auto [h_f8, h_s] = quantize_row_fast(g, o, h, "lmq");
+        logits = o.cast(fp8_gemm_fast(g, o, h_f8, h_s, lm_w, lm_s, "lm"), DType::F32, "lmf");
+    } else if (cfg_.dense_fp8) {
+        const auto mdw = g.input("hc_mixer.down.w", DType::F8, {cfg_.hc_lowrank, HCH});
+        const auto mds = g.input("hc_mixer.down.s", DType::F32, {cfg_.hc_lowrank});
+        const auto muw = g.input("hc_mixer.up.w", DType::F8, {HCH, cfg_.hc_lowrank});
+        const auto mus = g.input("hc_mixer.up.s", DType::F32, {HCH});
+        const auto lm_w = g.input("lm_head.w", DType::F8, {cfg_.vocab, H});
+        const auto lm_s = g.input("lm_head.s", DType::F32, {cfg_.vocab});
+        const auto h = build_gated_residual_pre_fp8(o, cfg_, T, hyper_in, mn, mdw, mds, muw, mus, false, "hcm").mixed;
+        auto [h_f8, h_s] = quantize_row_fast(g, o, h, "lmq");
+        logits = o.cast(fp8_gemm_fast(g, o, h_f8, h_s, lm_w, lm_s, "lm"), DType::F32, "lmf");
+    } else {
+        const auto md = g.input("hc_mixer.down", DType::BF16, {cfg_.hc_lowrank, HCH});
+        const auto mu = g.input("hc_mixer.up", DType::BF16, {HCH, cfg_.hc_lowrank});
+        const auto lm_w = g.input("lm_head", DType::BF16, {cfg_.vocab, H});
+        const auto h = build_gated_residual_pre(o, cfg_, T, hyper_in, mn, md, mu, kNoTensor, false, "hcm").mixed;
+        logits = o.linear_bf16(h, lm_w, "lm", DType::F32);
+    }
+    const auto amx = o.argmax(logits, "amx");
+    emit_out(g, "argmax", o.reshape(amx, {T}, "amxt"));
+    const std::string tag = cfg_.dense_fp8_selective ? "fn9s_head_ver_" : (cfg_.dense_fp8 ? "fn9f_head_ver_" : "fn9b_head_ver_");
+    slot = g.compile(tag + std::to_string(T));
+    return *slot;
+}
+
+void FlashNextStage::ensure_gdn_ver_cache(uint32_t T) {
+    const uint32_t ti = T - 2;
+    auto& gc = gdn_ver_cache_[ti];
+    if (gc.ready) return;
+    auto& r = get_gdn_verify_full_r(T);
+    const size_t n = r.tensors().size();
+    gc.hyper_in = r.tensor_index("hyper_in");
+    gc.hyper_out = r.tensor_index("hyper_out");
+    gc.conv_in = r.tensor_index("conv_in");
+    gc.conv_pad = r.tensor_index("conv_pad");
+    gc.ssm_in = r.tensor_index("ssm_in");
+    gc.ssm_out = r.tensor_index("ssm_out");
+    gc.qkv_stash = r.tensor_index("qkv_stash");
+    gc.decay_stash = r.tensor_index("decay_stash");
+    gc.beta_stash = r.tensor_index("beta_stash");
+    gc.addrs.resize(gdn_conv_.size());
+    const uint64_t half_gu = uint64_t(cfg_.num_experts / 2) * (2ULL * cfg_.moe_inter) * cfg_.hidden;
+
+    for (uint32_t l = cfg_.layer_start; l < cfg_.layer_end; ++l) {
+        if (cfg_.is_qsa[l]) continue;
+        const int gslot = layer_slot_[l - cfg_.layer_start];
+        auto& a = gc.addrs[gslot];
+        a.assign(n, 0);
+        auto set_b = [&](const Binding& b) {
+            const size_t idx = r.tensor_index(b.name);
+            if (idx != size_t(-1)) a[idx] = b.buffer->address() + b.offset;
+        };
+        set_b({"qkv_stash", &gdn_ver_qkv_[gslot], 0});
+        set_b({"decay_stash", &gdn_ver_decay_[gslot], 0});
+        set_b({"beta_stash", &gdn_ver_beta_[gslot], 0});
+        set_b({"conv_pad", &gdn_ver_conv_pad_[gslot], 0});
+        set_b(w_.bind("ahc.norm", L(l, "ahc.norm")));
+        set_b(w_.bind("gdn.conv", L(l, "gdn.conv")));
+        set_b(w_.bind("gdn.a_log", L(l, "gdn.a_log")));
+        set_b(w_.bind("gdn.dt_bias", L(l, "gdn.dt_bias")));
+        set_b(w_.bind("gdn.norm", L(l, "gdn.norm")));
+        set_b(w_.bind("mhc.norm", L(l, "mhc.norm")));
+        set_b(w_.bind("moe.gate", L(l, "moe.gate")));
+        set_b(w_.bind("moe.sh_gate", L(l, "moe.sh_gate")));
+        set_b(w_.bind_slice("moe.gu.w0", L(l, "moe.gu.w"), 0));
+        set_b(w_.bind_slice("moe.gu.w1", L(l, "moe.gu.w"), half_gu));
+        set_b(w_.bind("moe.gu.s", L(l, "moe.gu.s")));
+        set_b(w_.bind("moe.dn.w", L(l, "moe.dn.w")));
+        set_b(w_.bind("moe.dn.s", L(l, "moe.dn.s")));
+        if (cfg_.dense_fp8_selective) {
+            set_b(w_.bind("ahc.down_inj", L(l, "ahc.down_inj")));
+            set_b(w_.bind("ahc.up", L(l, "ahc.up")));
+            set_b(w_.bind("gdn.qkvzba.w", L(l, "gdn.qkvzba.w")));
+            set_b(w_.bind("gdn.qkvzba.s", L(l, "gdn.qkvzba.s")));
+            set_b(w_.bind("gdn.out.w", L(l, "gdn.out.w")));
+            set_b(w_.bind("gdn.out.s", L(l, "gdn.out.s")));
+            set_b(w_.bind("mhc.down_inj", L(l, "mhc.down_inj")));
+            set_b(w_.bind("mhc.up", L(l, "mhc.up")));
+            set_b(w_.bind("moe.sh_gu", L(l, "moe.sh_gu")));
+            set_b(w_.bind("moe.sh_dn", L(l, "moe.sh_dn")));
+        } else if (cfg_.dense_fp8) {
+            set_b(w_.bind("ahc.down_inj.w", L(l, "ahc.down_inj.w")));
+            set_b(w_.bind("ahc.down_inj.s", L(l, "ahc.down_inj.s")));
+            set_b(w_.bind("ahc.up.w", L(l, "ahc.up.w")));
+            set_b(w_.bind("ahc.up.s", L(l, "ahc.up.s")));
+            set_b(w_.bind("gdn.qkvzba.w", L(l, "gdn.qkvzba.w")));
+            set_b(w_.bind("gdn.qkvzba.s", L(l, "gdn.qkvzba.s")));
+            set_b(w_.bind("gdn.out.w", L(l, "gdn.out.w")));
+            set_b(w_.bind("gdn.out.s", L(l, "gdn.out.s")));
+            set_b(w_.bind("mhc.down_inj.w", L(l, "mhc.down_inj.w")));
+            set_b(w_.bind("mhc.down_inj.s", L(l, "mhc.down_inj.s")));
+            set_b(w_.bind("mhc.up.w", L(l, "mhc.up.w")));
+            set_b(w_.bind("mhc.up.s", L(l, "mhc.up.s")));
+            set_b(w_.bind("moe.sh_gu.w", L(l, "moe.sh_gu.w")));
+            set_b(w_.bind("moe.sh_gu.s", L(l, "moe.sh_gu.s")));
+            set_b(w_.bind("moe.sh_dn.w", L(l, "moe.sh_dn.w")));
+            set_b(w_.bind("moe.sh_dn.s", L(l, "moe.sh_dn.s")));
+        } else {
+            set_b(w_.bind("ahc.down", L(l, "ahc.down")));
+            set_b(w_.bind("ahc.up", L(l, "ahc.up")));
+            set_b(w_.bind("ahc.inj", L(l, "ahc.inj")));
+            set_b(w_.bind("gdn.qkvz", L(l, "gdn.qkvz")));
+            set_b(w_.bind("gdn.ba", L(l, "gdn.ba")));
+            set_b(w_.bind("gdn.out", L(l, "gdn.out")));
+            set_b(w_.bind("mhc.down", L(l, "mhc.down")));
+            set_b(w_.bind("mhc.up", L(l, "mhc.up")));
+            set_b(w_.bind("mhc.inj", L(l, "mhc.inj")));
+            set_b(w_.bind("moe.sh_gu", L(l, "moe.sh_gu")));
+            set_b(w_.bind("moe.sh_dn", L(l, "moe.sh_dn")));
+        }
+    }
+    gc.ready = true;
+}
+
+void FlashNextStage::ensure_qsa_ver_full_cache(uint32_t T, int mode_idx) {
+    const uint32_t ti = T - 2;
+    auto& qc = qsa_ver_full_cache_[ti][mode_idx];
+    if (qc.ready) return;
+    auto& r = get_qsa_verify_full_r(T, mode_idx);
+    const size_t n = r.tensors().size();
+    qc.hyper_in = r.tensor_index("hyper_in");
+    qc.hyper_out = r.tensor_index("hyper_out");
+    qc.cur_pos = r.tensor_index("cur_pos");
+    qc.qsa_mask = mode_idx < 3 ? r.tensor_index("qsa_mask") : size_t(-1);
+    qc.key = r.tensor_index("k_cache");
+    qc.value = r.tensor_index("v_cache");
+    qc.index = r.tensor_index("ik_cache");
+    qc.compressed = r.tensor_index("blk_k");
+    qc.addrs.resize(k_cache_.size());
+    const uint64_t half_gu = uint64_t(cfg_.num_experts / 2) * (2ULL * cfg_.moe_inter) * cfg_.hidden;
+
+    for (uint32_t l = cfg_.layer_start; l < cfg_.layer_end; ++l) {
+        if (!cfg_.is_qsa[l]) continue;
+        const int qslot = layer_slot_[l - cfg_.layer_start];
+        auto& a = qc.addrs[qslot];
+        a.assign(n, 0);
+        auto set_b = [&](const Binding& b) {
+            const size_t idx = r.tensor_index(b.name);
+            if (idx != size_t(-1)) a[idx] = b.buffer->address() + b.offset;
+        };
+        set_b({"cos_tab", &cos_tab_, 0});
+        set_b({"sin_tab", &sin_tab_, 0});
+        set_b({"k_ln_w", &qsa_k_ln_w_dev_[qslot], 0});
+        set_b(w_.bind("ahc.norm", L(l, "ahc.norm")));
+        set_b(w_.bind("attn.qn", L(l, "attn.qn")));
+        set_b(w_.bind("attn.kn", L(l, "attn.kn")));
+        set_b(w_.bind("idx.qn", L(l, "idx.qn")));
+        set_b(w_.bind("mhc.norm", L(l, "mhc.norm")));
+        set_b(w_.bind("moe.gate", L(l, "moe.gate")));
+        set_b(w_.bind("moe.sh_gate", L(l, "moe.sh_gate")));
+        set_b(w_.bind_slice("moe.gu.w0", L(l, "moe.gu.w"), 0));
+        set_b(w_.bind_slice("moe.gu.w1", L(l, "moe.gu.w"), half_gu));
+        set_b(w_.bind("moe.gu.s", L(l, "moe.gu.s")));
+        set_b(w_.bind("moe.dn.w", L(l, "moe.dn.w")));
+        set_b(w_.bind("moe.dn.s", L(l, "moe.dn.s")));
+        if (cfg_.dense_fp8_selective) {
+            set_b(w_.bind("ahc.down_inj", L(l, "ahc.down_inj")));
+            set_b(w_.bind("ahc.up", L(l, "ahc.up")));
+            set_b(w_.bind("attn.qkv_idx.w", L(l, "attn.qkv_idx.w")));
+            set_b(w_.bind("attn.qkv_idx.s", L(l, "attn.qkv_idx.s")));
+            set_b(w_.bind("attn.o.w", L(l, "attn.o.w")));
+            set_b(w_.bind("attn.o.s", L(l, "attn.o.s")));
+            set_b(w_.bind("mhc.down_inj", L(l, "mhc.down_inj")));
+            set_b(w_.bind("mhc.up", L(l, "mhc.up")));
+            set_b(w_.bind("moe.sh_gu", L(l, "moe.sh_gu")));
+            set_b(w_.bind("moe.sh_dn", L(l, "moe.sh_dn")));
+        } else if (cfg_.dense_fp8) {
+            set_b(w_.bind("ahc.down_inj.w", L(l, "ahc.down_inj.w")));
+            set_b(w_.bind("ahc.down_inj.s", L(l, "ahc.down_inj.s")));
+            set_b(w_.bind("ahc.up.w", L(l, "ahc.up.w")));
+            set_b(w_.bind("ahc.up.s", L(l, "ahc.up.s")));
+            set_b(w_.bind("attn.qkv_idx.w", L(l, "attn.qkv_idx.w")));
+            set_b(w_.bind("attn.qkv_idx.s", L(l, "attn.qkv_idx.s")));
+            set_b(w_.bind("attn.o.w", L(l, "attn.o.w")));
+            set_b(w_.bind("attn.o.s", L(l, "attn.o.s")));
+            set_b(w_.bind("mhc.down_inj.w", L(l, "mhc.down_inj.w")));
+            set_b(w_.bind("mhc.down_inj.s", L(l, "mhc.down_inj.s")));
+            set_b(w_.bind("mhc.up.w", L(l, "mhc.up.w")));
+            set_b(w_.bind("mhc.up.s", L(l, "mhc.up.s")));
+            set_b(w_.bind("moe.sh_gu.w", L(l, "moe.sh_gu.w")));
+            set_b(w_.bind("moe.sh_gu.s", L(l, "moe.sh_gu.s")));
+            set_b(w_.bind("moe.sh_dn.w", L(l, "moe.sh_dn.w")));
+            set_b(w_.bind("moe.sh_dn.s", L(l, "moe.sh_dn.s")));
+        } else {
+            set_b(w_.bind("ahc.down", L(l, "ahc.down")));
+            set_b(w_.bind("ahc.up", L(l, "ahc.up")));
+            set_b(w_.bind("ahc.inj", L(l, "ahc.inj")));
+            set_b(w_.bind("attn.qkv", L(l, "attn.qkv")));
+            set_b(w_.bind("idx.qk", L(l, "idx.qk")));
+            set_b(w_.bind("attn.o", L(l, "attn.o")));
+            set_b(w_.bind("mhc.down", L(l, "mhc.down")));
+            set_b(w_.bind("mhc.up", L(l, "mhc.up")));
+            set_b(w_.bind("mhc.inj", L(l, "mhc.inj")));
+            set_b(w_.bind("moe.sh_gu", L(l, "moe.sh_gu")));
+            set_b(w_.bind("moe.sh_dn", L(l, "moe.sh_dn")));
+        }
+    }
+    qc.ready = true;
+}
+
+void FlashNextStage::run_gdn_verify_full(uint32_t layer, uint32_t T, const DeviceBuffer* rx_in, uint64_t rx_off) {
+    ensure_gdn_ver_cache(T);
+    const uint32_t ti = T - 2;
+    auto& gc = gdn_ver_cache_[ti];
+    const int gslot = layer_slot_[layer - cfg_.layer_start];
+    auto& conv_src = gdn_conv_side_[gslot] ? gdn_conv_alt_[gslot] : gdn_conv_[gslot];
+    auto& ssm_src = gdn_ssm_side_[gslot] ? gdn_ssm_alt_[gslot] : gdn_ssm_[gslot];
+    auto& ssm_dst = gdn_ssm_side_[gslot] ? gdn_ssm_[gslot] : gdn_ssm_alt_[gslot];
+    const int next_h = cur_hyper_ ^ 1;
+    auto& addrs = gc.addrs[gslot];
+    addrs[gc.hyper_in] = rx_in ? (rx_in->address() + rx_off) : hyper_buf_[cur_hyper_].address();
+    addrs[gc.hyper_out] = hyper_buf_[next_h].address();
+    addrs[gc.conv_in] = conv_src.address();
+    addrs[gc.ssm_in] = ssm_src.address();
+    addrs[gc.ssm_out] = ssm_dst.address();
+    get_gdn_verify_full_r(T).enqueue_addrs(stream_, addrs);
+    cur_hyper_ = next_h;
+}
+
+void FlashNextStage::run_qsa_verify_full(uint32_t layer, uint32_t T, uint32_t pos, const DeviceBuffer* rx_in, uint64_t rx_off) {
+    const int mode_idx = decode_mega_mode_for(pos + T - 1u);
+    ensure_qsa_ver_full_cache(T, mode_idx);
+    const uint32_t ti = T - 2;
+    auto& qc = qsa_ver_full_cache_[ti][mode_idx];
+    const int qslot = layer_slot_[layer - cfg_.layer_start];
+    const int next_h = cur_hyper_ ^ 1;
+    auto& addrs = qc.addrs[qslot];
+    addrs[qc.hyper_in] = rx_in ? (rx_in->address() + rx_off) : hyper_buf_[cur_hyper_].address();
+    addrs[qc.hyper_out] = hyper_buf_[next_h].address();
+    addrs[qc.cur_pos] = pos_table_dev_.address() + uint64_t(pos) * 128ULL;
+    addrs[qc.key] = k_cache_[qslot].address();
+    addrs[qc.value] = v_cache_[qslot].address();
+    addrs[qc.index] = qsa_ik_cache_[qslot].address();
+    addrs[qc.compressed] = qsa_blk_k_cache_[qslot].address();
+    if (qc.qsa_mask != size_t(-1)) {
+        const uint32_t KV = kv_bucket_size(mode_idx);
+        const uint32_t stride = (mode_idx == 2) ? kQsaMaskStride2 : KV;
+        addrs[qc.qsa_mask] = qsa_dec_mask_[mode_idx].address() + uint64_t(pos) * stride * sizeof(float);
+    }
+    get_qsa_verify_full_r(T, mode_idx).enqueue_addrs(stream_, addrs);
+    cur_hyper_ = next_h;
+}
+
+void FlashNextStage::forward_stage0_verify(std::span<const int32_t> input_ids, uint32_t pos) {
+    const uint32_t T = uint32_t(input_ids.size());
+    if (T < 2 || T > kMaxVerifyT) throw std::invalid_argument("forward_stage0_verify: bad T");
+    std::memcpy(host_ids_.data(), input_ids.data(), T * sizeof(int32_t));
+    stream_.upload(host_ids_, 0, tok_ids_dev_, 0, T * sizeof(int32_t));
+    cur_hyper_ = 0;
+
+    get_embed_verify_r(T).enqueue(stream_, {
+        {"ids", &tok_ids_dev_, 0},
+        w_.bind("embed_tokens", "embed_tokens"),
+        {"hyper_out", &hyper_buf_[0], 0},
+    });
+
+    const bool has_ple = (ple_host_ != nullptr &&
+                          cfg_.ple_layer_idx >= int32_t(cfg_.layer_start) &&
+                          cfg_.ple_layer_idx < int32_t(cfg_.layer_end));
+    static const bool v9p = std::getenv("G2FN_V9_PROF") != nullptr;
+    double tg = 0, tq = 0;
+    if (v9p) stream_.synchronize();
+    for (uint32_t l = cfg_.layer_start; l < cfg_.layer_end; ++l) {
+        if (has_ple && int32_t(l) == cfg_.ple_layer_idx) {
+            verify_saved_ple_ctx_ = ple_host_->get_ctx();
+            ple_host_->lookup(input_ids, host_ple_emb_.as<uint16_t>());
+            stream_.upload(host_ple_emb_, 0, ple_emb_dev_, 0, uint64_t(T) * cfg_.hidden * 2ULL);
+            const int next_h = cur_hyper_ ^ 1;
+            auto& cin = ple_conv_state_[ple_conv_side_];
+            get_ple_verify_r(T).enqueue(stream_, {
+                {"hyper_in", &hyper_buf_[cur_hyper_], 0},
+                {"ple_emb", &ple_emb_dev_, 0},
+                {"conv_in", &cin, 0},
+                {"conv_pad", &ple_conv_pad_dev_, 0},
+                {"hyper_out", &hyper_buf_[next_h], 0},
+                w_.bind("key_proj", L(l, "ple.key_proj")),
+                w_.bind("value_proj", L(l, "ple.value_proj")),
+                w_.bind("norm_key", L(l, "ple.norm_key")),
+                w_.bind("norm_query", L(l, "ple.norm_query")),
+                w_.bind("norm_conv", L(l, "ple.norm_conv")),
+                w_.bind("conv1d", L(l, "ple.conv1d")),
+            });
+            cur_hyper_ = next_h;
+        }
+        if (v9p) {
+            stream_.synchronize();
+            const auto t0 = steady_ns();
+            if (cfg_.is_qsa[l]) { run_qsa_verify_full(l, T, pos); stream_.synchronize(); tq += double(steady_ns() - t0) / 1e6; }
+            else { run_gdn_verify_full(l, T); stream_.synchronize(); tg += double(steady_ns() - t0) / 1e6; }
+        } else {
+            if (cfg_.is_qsa[l]) run_qsa_verify_full(l, T, pos);
+            else run_gdn_verify_full(l, T);
+        }
+    }
+    if (v9p) {
+        static int cnt = 0;
+        if (++cnt <= 5) std::fprintf(stderr, "[V9PROF S0 pos=%u T=%u] gdn=%.2f ms, qsa=%.2f ms, tot=%.2f ms\n", pos, T, tg, tq, tg+tq);
+    }
+}
+
+void FlashNextStage::forward_stage1_verify(const DeviceBuffer& p2p_rx_buf, uint64_t rx_off, uint32_t T, uint32_t pos,
+                                           int32_t* argmax_out) {
+    if (T < 2 || T > kMaxVerifyT) throw std::invalid_argument("forward_stage1_verify: bad T");
+    cur_hyper_ = 0;
+    for (uint32_t l = cfg_.layer_start; l < cfg_.layer_end; ++l) {
+        const DeviceBuffer* rx_in = (l == cfg_.layer_start) ? &p2p_rx_buf : nullptr;
+        if (cfg_.is_qsa[l]) {
+            run_qsa_verify_full(l, T, pos, rx_in, rx_off);
+        } else {
+            run_gdn_verify_full(l, T, rx_in, rx_off);
+        }
+    }
+    std::vector<Binding> hb = {
+        {"hyper_in", &hyper_buf_[cur_hyper_], 0},
+        {"argmax", &argmax_dev_, 0},
+        w_.bind("hc_mixer.norm", "hc_mixer.norm"),
+    };
+    if (cfg_.dense_fp8_selective) {
+        hb.push_back(w_.bind("hc_mixer.down", "hc_mixer.down"));
+        hb.push_back(w_.bind("hc_mixer.up", "hc_mixer.up"));
+        hb.push_back(w_.bind("lm_head.w", "lm_head.w"));
+        hb.push_back(w_.bind("lm_head.s", "lm_head.s"));
+    } else if (cfg_.dense_fp8) {
+        hb.push_back(w_.bind("hc_mixer.down.w", "hc_mixer.down.w"));
+        hb.push_back(w_.bind("hc_mixer.down.s", "hc_mixer.down.s"));
+        hb.push_back(w_.bind("hc_mixer.up.w", "hc_mixer.up.w"));
+        hb.push_back(w_.bind("hc_mixer.up.s", "hc_mixer.up.s"));
+        hb.push_back(w_.bind("lm_head.w", "lm_head.w"));
+        hb.push_back(w_.bind("lm_head.s", "lm_head.s"));
+    } else {
+        hb.push_back(w_.bind("hc_mixer.down", "hc_mixer.down"));
+        hb.push_back(w_.bind("hc_mixer.up", "hc_mixer.up"));
+        hb.push_back(w_.bind("lm_head", "lm_head"));
+    }
+    get_stage1_head_verify_r(T).enqueue(stream_, hb);
+    stream_.download(argmax_dev_, 0, host_argmax_, 0, T * sizeof(int32_t));
+    stream_.synchronize();
+    std::memcpy(argmax_out, host_argmax_.data(), T * sizeof(int32_t));
+}
+
+void FlashNextStage::commit_verify(uint32_t T, uint32_t n_acc, std::span<const int32_t> accepted_ids) {
+    if (n_acc < 1 || n_acc > T || T < 2 || T > kMaxVerifyT) {
+        throw std::invalid_argument("commit_verify: invalid T/n_acc");
+    }
+    const uint64_t conv_row_bytes = uint64_t(cfg_.conv_dim()) * 2ULL;
+    const uint64_t conv_state_bytes = uint64_t(cfg_.conv_kernel - 1) * conv_row_bytes;
+
+    for (size_t gslot = 0; gslot < gdn_conv_.size(); ++gslot) {
+        if (n_acc == T) {
+            // Full accept: ZERO-COST pointer flip (ssm_alt already holds the exact T-step state!)
+            gdn_ssm_side_[gslot] ^= 1;
+        } else {
+            auto& ssm_src = gdn_ssm_side_[gslot] ? gdn_ssm_alt_[gslot] : gdn_ssm_[gslot];
+            auto& ssm_dst = gdn_ssm_side_[gslot] ? gdn_ssm_[gslot] : gdn_ssm_alt_[gslot];
+            get_gdn_commit_t_r(T).enqueue(stream_, {
+                {"ssm_in", &ssm_src, 0},
+                {"qkv_act", &gdn_ver_qkv_[gslot], 0},
+                {"decay", &gdn_ver_decay_[gslot], 0},
+                {"beta", &gdn_ver_beta_[gslot], 0},
+                {"n_acc", &pos_table_dev_, uint64_t(n_acc) * 128ULL},
+                {"ssm_out", &ssm_dst, 0},
+            });
+            gdn_ssm_side_[gslot] ^= 1;
+        }
+        auto& conv_dst = gdn_conv_side_[gslot] ? gdn_conv_[gslot] : gdn_conv_alt_[gslot];
+        stream_.copy(gdn_ver_conv_pad_[gslot], uint64_t(n_acc) * conv_row_bytes,
+                     conv_dst, 0, conv_state_bytes);
+        gdn_conv_side_[gslot] ^= 1;
+    }
+
+    const bool has_ple = (ple_host_ != nullptr &&
+                          cfg_.ple_layer_idx >= int32_t(cfg_.layer_start) &&
+                          cfg_.ple_layer_idx < int32_t(cfg_.layer_end));
+    if (has_ple) {
+        const uint64_t hch_bytes = uint64_t(cfg_.hc_hidden()) * 2ULL;
+        auto& cout = ple_conv_state_[ple_conv_side_ ^ 1];
+        stream_.copy(ple_conv_pad_dev_, uint64_t(n_acc) * hch_bytes,
+                     cout, 0, uint64_t(cfg_.ple_conv_state_len()) * hch_bytes);
+        ple_conv_side_ ^= 1;
+        if (n_acc < T) {
+            ple_host_->set_ctx(verify_saved_ple_ctx_);
+            ple_host_->advance_ctx(accepted_ids);
+        }
+    }
+}
+
 int FlashNextStage::decode_mega_mode_for(uint32_t pos) const {
     if (k_cache_.empty()) return 0;
     const uint32_t total_len = pos + 1u;
@@ -4193,6 +5154,10 @@ run_head_label:
 
 std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt) {
     if (opt.pci0 == opt.pci1) throw std::invalid_argument("PP=2 requires two different PCI addresses");
+    if (opt.mtp_k < 1 || opt.mtp_k >= FlashNextStage::kMaxVerifyT) {
+        throw std::invalid_argument("--mtp-k must be between 1 and " +
+                                    std::to_string(FlashNextStage::kMaxVerifyT - 1));
+    }
     const bool dynamic = opt.slots > 1 || opt.host_cache_bytes > 0;
     if (!opt.slots || opt.slots > 8) throw std::invalid_argument("PP supports 1–8 sessions");
     if (dynamic && (std::getenv("G2FN_FULL_MEGA") || std::getenv("G2FN_BLOCK4"))) {
@@ -4362,6 +5327,65 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                     p2p->rank1_verify(dev1, stream1, request.bytes);
                     continue;
                 }
+                if (request.cmd == P2PCmd::VERIFY_MTP) {
+                    const uint32_t T = request.seq_len;
+                    if (!mtp || T < 2 || T > FlashNextStage::kMaxVerifyT ||
+                        request.bytes != step_bytes * T || request.pos + T > opt.max_ctx) {
+                        throw std::invalid_argument("Invalid PP VERIFY_MTP request");
+                    }
+                    const auto start = steady_ns();
+                    int32_t target_toks[FlashNextStage::kMaxVerifyT] = {};
+                    const auto tv0 = steady_ns();
+                    stage1.forward_stage1_verify(p2p->rank1_rx_buffer(), p2p->rank1_rx_offset(),
+                                                 T, request.pos, target_toks);
+                    const auto tv1 = steady_ns();
+                    const auto verify_ids = std::span(p2p->mailbox()->mtp_tokens, T);
+                    P2PResult result{};
+                    result.started_ns = start;
+                    uint32_t n_acc = 1;
+                    for (uint32_t j = 0; j < T - 1; ++j) {
+                        if (target_toks[j] == verify_ids[j + 1]) {
+                            result.accepted_tokens[j] = verify_ids[j + 1];
+                            ++n_acc;
+                            if (verify_ids[j + 1] == request.eos0 || verify_ids[j + 1] == request.eos1) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    result.n_acc = n_acc;
+                    result.token = target_toks[n_acc - 1];
+                    p2p->rank1_signal_verify(n_acc);
+                    stage1.commit_verify(T, n_acc);
+                    const auto& hidden = stage1.output_hyper();
+                    if (request.pos > 0) mtp->observe(previous_residual, 0, verify_ids[0]);
+                    if (n_acc > 1) mtp->observe_rows(hidden, 0, verify_ids.subspan(1, n_acc - 1));
+                    stream1.copy(hidden, uint64_t(n_acc - 1) * step_bytes, previous_residual, 0, step_bytes);
+                    const uint32_t pos_after = request.pos + n_acc;
+                    const bool hit_eos = (result.token == request.eos0 || result.token == request.eos1) ||
+                                         (n_acc > 1 && (result.accepted_tokens[n_acc - 2] == request.eos0 ||
+                                                        result.accepted_tokens[n_acc - 2] == request.eos1));
+                    const uint32_t want_k = request.draft_k ? request.draft_k : opt.mtp_k;
+                    if (!hit_eos && want_k > 0 && opt.max_ctx > pos_after + 1 &&
+                        (!dynamic || pos_after < mtp->capacity())) {
+                        const uint32_t max_k = std::min<uint32_t>(want_k, opt.max_ctx - pos_after - 1);
+                        result.draft_count = mtp->predict_chain(previous_residual, 0, result.token,
+                                                                max_k, result.draft_tokens);
+                        result.draft_token = result.draft_count ? result.draft_tokens[0] : -1;
+                    } else {
+                        stream1.synchronize();
+                    }
+                    result.finished_ns = steady_ns();
+                    static const bool v9p = std::getenv("G2FN_V9_PROF") != nullptr;
+                    if (v9p) {
+                        static int r1c = 0;
+                        if (++r1c <= 8) std::fprintf(stderr, "[V9PROF R1 pos=%u T=%u n_acc=%u] s1_ver=%.2f ms, post+commit+mtp=%.2f ms\n",
+                            request.pos, T, n_acc, double(tv1 - tv0) / 1e6, double(result.finished_ns - tv1) / 1e6);
+                    }
+                    p2p->rank1_signal_done(result);
+                    continue;
+                }
                 const uint32_t vlen = request.valid_len ? request.valid_len : request.seq_len;
                 if (request.cmd != P2PCmd::STEP || request.bytes != step_bytes * request.seq_len ||
                     request.pos >= opt.max_ctx || vlen == 0 || vlen > request.seq_len ||
@@ -4379,17 +5403,20 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
                     const auto& hidden = stage1.output_hyper();
                     const auto tokens = std::span(p2p->mailbox()->mtp_tokens, vlen);
                     if (request.pos > 0) mtp->observe(previous_residual, 0, tokens.front());
-                    mtp->observe_rows(hidden, 0, tokens.subspan(1));
+                    if (vlen > 1) mtp->observe_rows(hidden, 0, tokens.subspan(1));
                     stream1.copy(hidden, uint64_t(vlen - 1) * step_bytes, previous_residual, 0, step_bytes);
                     if (request.save_cp_slot >= 0) save_draft_checkpoint(uint32_t(request.save_cp_slot));
                     const uint32_t pos_after = request.pos + vlen;
+                    const uint32_t want_k = request.draft_k ? request.draft_k : opt.mtp_k;
                     if (request.compute_head && !request.need_logits && !request.defer_draft &&
-                        opt.max_ctx - pos_after >= 2 && (!dynamic || pos_after <= mtp->capacity())) {
-                        const auto restore = mtp->size();
-                        result.draft_token = mtp->predict(previous_residual, 0, token);
-                        mtp->rewind(restore);
+                        want_k > 0 && opt.max_ctx > pos_after + 1 && (!dynamic || pos_after < mtp->capacity())) {
+                        const uint32_t max_k = std::min<uint32_t>(want_k, opt.max_ctx - pos_after - 1);
+                        result.draft_count = mtp->predict_chain(previous_residual, 0, token,
+                                                                max_k, result.draft_tokens);
+                        result.draft_token = result.draft_count ? result.draft_tokens[0] : -1;
+                    } else {
+                        stream1.synchronize();
                     }
-                    stream1.synchronize();
                 }
                 result.finished_ns = steady_ns();
                 p2p->rank1_signal_done(result);
@@ -4405,6 +5432,7 @@ std::unique_ptr<DualCardFlashNext> DualCardFlashNext::launch(const Options& opt)
     auto engine = std::unique_ptr<DualCardFlashNext>(new DualCardFlashNext());
     engine->overlap_prefill_ = opt.overlap_prefill;
     engine->mtp_enabled_ = !opt.mtp_pack.empty();
+    engine->mtp_k_ = opt.mtp_k;
     engine->stage1_config_ = cfg1;
     engine->host_cache_limit_ = opt.host_cache_bytes;
     engine->host_cache_min_tokens_ = opt.host_cache_min_tokens;
@@ -4451,7 +5479,7 @@ void DualCardFlashNext::reset() {
     active_tokens_.clear();
     checkpoints_.clear();
     next_cp_slot_ = 0;
-    draft_token_ = -1;
+    draft_count_ = 0;
     draft_seed_ = -1;
     prompt_pos_ = 0;
 }
@@ -4469,7 +5497,8 @@ void DualCardFlashNext::select_session(uint32_t slot) {
         std::swap(next_cp_slot_, s.next_checkpoint);
         std::swap(session_rows_, s.capacity);
         std::swap(prompt_pos_, s.prompt_pos);
-        std::swap(draft_token_, s.draft_token);
+        std::swap(draft_tokens_, s.draft_tokens);
+        std::swap(draft_count_, s.draft_count);
         std::swap(draft_seed_, s.draft_seed);
     };
     p2p_->rank0_control({.cmd = P2PCmd::SELECT_SESSION, .seq_len = slot}, [&] {
@@ -4487,7 +5516,8 @@ void DualCardFlashNext::configure_session(uint32_t capacity) {
     active_tokens_.clear();
     checkpoints_.clear();
     next_cp_slot_ = prompt_pos_ = 0;
-    draft_token_ = draft_seed_ = -1;
+    draft_count_ = 0;
+    draft_seed_ = -1;
 }
 
 void DualCardFlashNext::discard_session() { configure_session(0); }
@@ -4638,7 +5668,8 @@ int32_t DualCardFlashNext::prefill_range(std::span<const int32_t> prompt_ids, ui
     }
 
     const auto final_res = p2p_->rank0_collect();
-    draft_token_ = final_res.draft_token;
+    draft_count_ = final_res.draft_count;
+    for (uint32_t i = 0; i < draft_count_; ++i) draft_tokens_[i] = final_res.draft_tokens[i];
     draft_seed_ = final_res.token;
     if (last_logits_out) {
         std::memcpy(last_logits_out, p2p_->mailbox()->logits, uint64_t(vocab_size()) * sizeof(float));
@@ -4766,7 +5797,8 @@ int32_t DualCardFlashNext::decode_step(int32_t token_id, uint32_t pos, float* lo
     if (out_p2p_ms) *out_p2p_ms = s0_plus_p2p_ms;
 
     const auto result = p2p_->rank0_collect();
-    draft_token_ = result.draft_token;
+    draft_count_ = result.draft_count;
+    for (uint32_t i = 0; i < draft_count_; ++i) draft_tokens_[i] = result.draft_tokens[i];
     draft_seed_ = result.token;
     if (out_stage1_ms) *out_stage1_ms = result.stage_ms();
     if (logits_out) {
@@ -4778,51 +5810,54 @@ int32_t DualCardFlashNext::decode_step(int32_t token_id, uint32_t pos, float* lo
     return result.token;
 }
 
-DualCardFlashNext::GreedyStep DualCardFlashNext::decode_greedy(int32_t token_id, uint32_t pos, bool allow_draft) {
-    if (!mtp_enabled_ || !allow_draft || token_id != draft_seed_ || draft_token_ < 0 ||
-        uint32_t(draft_token_) >= vocab_size() || pos != active_tokens_.size() ||
-        pos >= max_context() || max_context() - pos < 2) {
-        return {-1, decode_step(token_id, pos)};
+DualCardFlashNext::GreedyStep DualCardFlashNext::decode_greedy(int32_t token_id, uint32_t pos,
+                                                               uint32_t max_drafts, int32_t eos0, int32_t eos1) {
+    const uint32_t ctx_lim = (pos < max_context()) ? (max_context() - pos) : 0u;
+    const uint32_t cap_lim = session_rows_ ? (pos < session_rows_ ? session_rows_ - pos : 0u) : ctx_lim;
+    const uint32_t avail_ctx = std::min(ctx_lim, cap_lim);
+    const uint32_t k_use = (mtp_enabled_ && token_id == draft_seed_ && pos == active_tokens_.size() && avail_ctx >= 2)
+                           ? std::min<uint32_t>(draft_count_, std::min<uint32_t>(max_drafts, std::min<uint32_t>(mtp_k_, avail_ctx - 1)))
+                           : 0u;
+    if (k_use == 0) {
+        GreedyStep gs{};
+        gs.next = decode_step(token_id, pos);
+        return gs;
     }
-    const int32_t candidate = draft_token_;
-    const auto seed_ids = std::span<const int32_t>(&token_id, 1);
-    const auto next_ids = std::span<const int32_t>(&candidate, 1);
-    const uint64_t bytes = uint64_t(config().hc_hidden()) * sizeof(uint16_t);
-    stage0_->forward_stage0(seed_ids, pos);
-    p2p_->rank0_submit(*stream0_, stage0_->output_hyper().address(), {
-        .cmd = P2PCmd::STEP, .pos = pos, .seq_len = 1, .bytes = bytes,
-        .compute_head = true, .defer_draft = true,
-    }, seed_ids);
-
-    // Keep the target's single-row math. Only rank 0 runs the guessed row
-    // before rank 1 scores the seed. A rejected row never reaches rank 1.
-    const auto start = steady_ns();
-    const uint32_t slot = FlashNextStage::kMaxCheckpoints - 1;
-    stage0_->save_checkpoint(slot, pos + 1);
-    stage0_->forward_stage0(next_ids, pos + 1);
-    stream0_->synchronize();
-    const auto end = steady_ns();
-    const auto seed = p2p_->rank0_collect();
-    draft_overlap_ns_ += std::max<int64_t>(0, std::min(end, seed.finished_ns) -
-                                             std::max(start, seed.started_ns));
-    active_tokens_.push_back(token_id);
-    ++draft_attempted_;
-    if (seed.token != candidate) {
-        stage0_->restore_checkpoint(slot);
-        draft_token_ = -1;
-        draft_seed_ = -1;
-        return {-1, seed.token};
+    const uint32_t T = k_use + 1;
+    std::array<int32_t, FlashNextStage::kMaxVerifyT> verify_ids{};
+    verify_ids[0] = token_id;
+    for (uint32_t j = 0; j < k_use; ++j) {
+        if (draft_tokens_[j] < 0 || uint32_t(draft_tokens_[j]) >= vocab_size()) {
+            GreedyStep gs{};
+            gs.next = decode_step(token_id, pos);
+            return gs;
+        }
+        verify_ids[j + 1] = draft_tokens_[j];
     }
-
+    const auto vspan = std::span<const int32_t>(verify_ids.data(), T);
+    const uint64_t step_bytes = uint64_t(config().hc_hidden()) * sizeof(uint16_t);
+    stage0_->forward_stage0_verify(vspan, pos);
     p2p_->rank0_submit(*stream0_, stage0_->output_hyper().address(), {
-        .cmd = P2PCmd::STEP, .pos = pos + 1, .seq_len = 1, .bytes = bytes, .compute_head = true,
-    }, next_ids);
-    const auto confirmed = p2p_->rank0_collect();
-    active_tokens_.push_back(candidate);
-    ++draft_accepted_;
-    draft_token_ = confirmed.draft_token;
-    draft_seed_ = confirmed.token;
-    return {candidate, confirmed.token};
+        .cmd = P2PCmd::VERIFY_MTP, .pos = pos, .seq_len = T, .valid_len = T,
+        .bytes = step_bytes * T, .compute_head = true,
+        .draft_k = mtp_k_, .eos0 = eos0, .eos1 = eos1,
+    }, vspan);
+    const uint32_t n_acc = p2p_->rank0_wait_verify();
+    if (!n_acc || n_acc > T) throw std::runtime_error("Invalid PP verification acceptance count");
+    stage0_->commit_verify(T, n_acc, vspan.first(n_acc));
+    const auto res = p2p_->rank0_collect();
+    for (uint32_t i = 0; i < n_acc; ++i) active_tokens_.push_back(verify_ids[i]);
+    draft_attempted_ += k_use;
+    draft_accepted_ += (n_acc - 1);
+    draft_count_ = res.draft_count;
+    for (uint32_t i = 0; i < draft_count_; ++i) draft_tokens_[i] = res.draft_tokens[i];
+    draft_seed_ = res.token;
+    GreedyStep gs{};
+    gs.accepted_count = n_acc - 1;
+    for (uint32_t i = 0; i < gs.accepted_count; ++i) gs.accepted_tokens[i] = res.accepted_tokens[i];
+    gs.accepted = gs.accepted_count ? gs.accepted_tokens[0] : -1;
+    gs.next = res.token;
+    return gs;
 }
 
 }  // namespace g2e

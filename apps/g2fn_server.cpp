@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <numeric>
@@ -66,7 +67,7 @@ void usage(const char* prog) {
         "Usage: %s --model-dir DIR --stage0 PATH --stage1 PATH [--ple-meta PATH]\n"
         "          [--host 0.0.0.0] [--port 8000] [--served-model-name NAME]\n"
         "          [--pci0 0000:02:00.0] [--pci1 0000:03:00.0] [--max-ctx 8192] [--populate-ple | --ple-local-copy]\n"
-        "          [--verify-p2p] [--mtp PATH] [--slots 1] [--kv-pool-tokens N] [--kv-offload-gib N] [--kv-offload-min-tokens N]\n", prog);
+        "          [--verify-p2p] [--mtp PATH] [--mtp-k 3] [--slots 1] [--kv-pool-tokens N] [--kv-offload-gib N] [--kv-offload-min-tokens N]\n", prog);
 }
 
 // Admission and other sessions can line up while an inference step owns the engine.
@@ -242,6 +243,7 @@ int main(int argc, char** argv) try {
         }
         else if (a == "--verify-p2p") opt.verify_p2p = true;
         else if (a == "--mtp") opt.mtp_pack = need();
+        else if (a == "--mtp-k") opt.mtp_k = uint32_t(std::stoul(need()));
         else { usage(argv[0]); return 2; }
     }
 
@@ -274,6 +276,16 @@ int main(int argc, char** argv) try {
     };
 
     httplib::Server svr;
+    svr.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[REQ] inference error: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[REQ] unknown inference error\n");
+        }
+        res.status = 500;
+    });
 
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("{\"status\":\"ok\"}", "application/json");
@@ -421,19 +433,23 @@ int main(int argc, char** argv) try {
             while (comp_toks < max_tokens && emit_token(next_tok)) {
                 if (comp_toks >= max_tokens || pos >= opt.max_ctx - 1) break;
                 if (!sampled && !opt.mtp_pack.empty()) {
-                    const bool room = max_tokens - comp_toks >= 2 && opt.max_ctx - pos >= 3;
+                    const uint32_t rem_tok = (max_tokens > comp_toks + 1) ? uint32_t(max_tokens - comp_toks - 1) : 0u;
+                    const uint32_t rem_ctx = (opt.max_ctx > pos + 2) ? uint32_t(opt.max_ctx - pos - 2) : 0u;
+                    const uint32_t max_d = std::min(rem_tok, rem_ctx);
                     const auto decoded = lease.run([&] {
                         const auto before = engine->draft_attempted();
-                        const auto result = engine->decode_greedy(next_tok, pos++, room);
+                        const auto result = engine->decode_greedy(next_tok, pos, max_d, eos0, eos1);
                         proposed += engine->draft_attempted() - before;
-                        accepted += result.accepted >= 0;
+                        accepted += result.accepted_count;
                         return result;
                     });
+                    pos += 1u + decoded.accepted_count;
                     next_tok = decoded.next;
-                    if (decoded.accepted >= 0) {
-                        ++pos;
-                        if (!emit_token(decoded.accepted)) break;
+                    bool stop_now = false;
+                    for (uint32_t i = 0; i < decoded.accepted_count; ++i) {
+                        if (!emit_token(decoded.accepted_tokens[i])) { stop_now = true; break; }
                     }
+                    if (stop_now) break;
                 } else {
                     next_tok = lease.run([&] { return engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr); });
                     if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);
@@ -543,19 +559,23 @@ int main(int argc, char** argv) try {
                     if (comp_toks >= max_tokens || pos >= opt.max_ctx - 1) break;
                     if (sink.is_writable && !sink.is_writable()) { client_gone = true; break; }
                     if (!sampled && !opt.mtp_pack.empty()) {
-                        const bool room = max_tokens - comp_toks >= 2 && opt.max_ctx - pos >= 3;
+                        const uint32_t rem_tok = (max_tokens > comp_toks + 1) ? uint32_t(max_tokens - comp_toks - 1) : 0u;
+                        const uint32_t rem_ctx = (opt.max_ctx > pos + 2) ? uint32_t(opt.max_ctx - pos - 2) : 0u;
+                        const uint32_t max_d = std::min(rem_tok, rem_ctx);
                         const auto decoded = lease.run([&] {
                             const auto before = engine->draft_attempted();
-                            const auto result = engine->decode_greedy(next_tok, pos++, room);
+                            const auto result = engine->decode_greedy(next_tok, pos, max_d, eos0, eos1);
                             proposed += engine->draft_attempted() - before;
-                            accepted += result.accepted >= 0;
+                            accepted += result.accepted_count;
                             return result;
                         });
+                        pos += 1u + decoded.accepted_count;
                         next_tok = decoded.next;
-                        if (decoded.accepted >= 0) {
-                            ++pos;
-                            if (!emit_token(decoded.accepted)) break;
+                        bool stop_now = false;
+                        for (uint32_t i = 0; i < decoded.accepted_count; ++i) {
+                            if (!emit_token(decoded.accepted_tokens[i])) { stop_now = true; break; }
                         }
+                        if (stop_now) break;
                     } else {
                         next_tok = lease.run([&] { return engine->decode_step(next_tok, pos++, sampled ? logits.data() : nullptr); });
                         if (sampled) next_tok = sample_logits(logits.data(), engine->vocab_size(), temperature, top_p, top_k, rng);

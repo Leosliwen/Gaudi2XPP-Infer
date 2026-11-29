@@ -6,7 +6,7 @@
 
 - **PP2 与 PCIe P2P**。Stage 0 运行输入嵌入、PLE 和语言层 0–23。Stage 1 运行语言层 24–47 和 LM head。长提示按块预填充，两个阶段可处理相邻分块。中间分块跳过 LM head。
 - **v8s FP8 路径**。两卡使用转换后的 FP8 权重包和融合的逐层解码图。QSA 按上下文长度选择稠密或稀疏注意力路径，各会话保留独立的 QSA KV、索引和 GDN 状态。
-- **原生 MTP**。从模型原始检查点提取草稿层，放在 Stage 1，并复用其 LM head。已确认的提示 token 批量写入草稿 KV。贪心解码时，Stage 1 验证当前 token 的同时，Stage 0 可提前计算草稿候选。启用 `--mtp` 后，省略 `temperature` 时默认使用 `0`。显式使用非零温度时走普通采样。
+- **原生 MTP**。从原始检查点提取草稿层，在 Stage 1 本地生成最多三个连续候选。两张卡在同一个短窗口里验证 seed 和候选。窗口内的路由专家去重，验证后只提交接受的前缀。启用 `--mtp` 后，省略 `temperature` 时默认使用 `0`，显式使用非零温度时走普通采样。
 - **NUMA 本地 PLE**。`--ple-local-copy` 在启动时预读 128 个 FP8 PLE 分片。CPU 查表后只上传本次需要的 BF16 向量。部署通过启动命令指定 CPU 和内存节点，实测 47.684 GiB 的 PLE 数据页都在两张 Gaudi2 所在的 NUMA 0。
 - **动态 KV 预算与主机前缀缓存**。两卡按共同的 token 预算接纳请求。当前部署使用 1,310,720 个预留 token 和 32 GiB 主机缓存。空闲槽位被覆盖或驱逐时，可保存主模型及 MTP 的前缀状态，按 token 匹配回载。一个 6,487 token 请求在驱逐后重放，实测从主机回载 6,144 个 token，生成结果保持一致。
 
@@ -18,7 +18,7 @@
 
 ## 实测速度
 
-测试平台为两张 HL-225 Gaudi2，各 96 GiB HBM，PP24/24、PCIe P2P、NUMA 0，使用生产 v8s 权重包和原生 MTP。下表是单个 SSE 请求，前缀未命中，每次生成 128 token。decode 速率采用服务日志口径，用首 token 之后生成的 token 数除以解码墙钟时间。
+测试平台为两张 HL-225 Gaudi2，各 96 GiB HBM，PP24/24、PCIe P2P、NUMA 0。下表是 `690d6bd` 版本的单行 MTP 基线，单个 SSE 请求前缀未命中，每次生成 128 token。decode 速率采用服务日志口径，用首 token 之后生成的 token 数除以解码墙钟时间。
 
 | 输入 token | Prefill 耗时（ms） | Prefill（tok/s） | Decode（tok/s） |
 | ---: | ---: | ---: | ---: |
@@ -37,6 +37,8 @@
 - **近满 256K**。262,107 token 输入中从主机回载 2,048 token，新预填充 260,059 token，日志速率 **2,621.7 tok/s**，端到端 **99.59 秒**，生成 1 token。该用例用于验证长上下文。
 
 线上测速日志为 `packs/native-mtp/live-current.log`，并发与回载验收为 `packs/native-mtp/slots-fifo-validation.log`，长上下文验收为 `packs/native-mtp/slots-256k-validation.log`。日志、模型、权重包和编译缓存留在部署机。
+
+V9 整窗验证用相同的 38 token 代码提示生成 160 token。普通贪心解码为 **80.78 tok/s**，K=3 验证图热态为 **98.45 tok/s**，首次生成该组验证图时为 **73.54 tok/s**。端到端文本逐字节一致。独立的 HTTP 对拍涵盖代码、散文、SSE 和 2,757 token 的稀疏 QSA 前缀回放。实测及与 Strata 的实现对照见 [V9 验证记录](MTP_INTEGRATION.md#v9-多-token-验证)。
 
 ## 构建与启动
 
@@ -58,7 +60,7 @@ numactl --cpunodebind=0 --membind=0 ./build-slots/g2fn_server \
   --model-dir "$model" \
   --stage0 "$pack/stage0.g2w" --stage1 "$pack/stage1.g2w" --ple-meta "$pack/ple_meta.json" \
   --pci0 0000:02:00.0 --pci1 0000:03:00.0 --host 127.0.0.1 --port 18128 \
-  --max-ctx 262144 --ple-local-copy --verify-p2p --mtp "$draft" \
+  --max-ctx 262144 --ple-local-copy --verify-p2p --mtp "$draft" --mtp-k 3 \
   --slots 8 --kv-pool-tokens 1310720 --kv-offload-gib 32 --kv-offload-min-tokens 1024
 ```
 

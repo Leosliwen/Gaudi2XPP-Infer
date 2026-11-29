@@ -100,3 +100,25 @@ numactl --cpunodebind=0 --membind=0 "$run/build-slots/g2fn_server" \
 实机验收混合了 4 条普通 HTTP 请求和 4 条 SSE 请求，峰值活动槽位为 8，8 条输出、停止原因和生成 token 数都与原单槽 MTP 服务一致。用不同请求驱逐显存槽位后，6,487 token 的 SSE 重放从主机回载了 6,144 个前缀 token，输出仍与原服务一致。另验收了非零温度和 41,627 token 稀疏预填充。验证日志保存在 `packs/native-mtp/slots-fifo-validation.log` 和 `packs/native-mtp/slots-long-validation.log`。
 
 单路 262,107 token 请求完成生成，命中 2,048 个主机前缀 token，新预填充 260,059 个 token。两卡均分配了 5.00 GiB 的 256K QSA 预填充工作区，MTP 接受 1 个候选，结果为 `Paris`。该请求总耗时 99.59 秒，记录在 `packs/native-mtp/slots-256k-validation.log`。总容量可以预留五个 256K 槽位，验收覆盖一路接近满长和八路短请求。
+
+## V9 多 token 验证
+
+继续开发时，Linux 工作树已有未提交的 V9 实现。它在卡 1 上生成多步草稿链，两张卡用一个短验证窗口计算目标模型，校验每个位置的 argmax，并按连续接受的长度提交 GDN、PLE 和草稿状态。现有日志中的一个短提示在原型上输出逐字节一致，解码为 39.98 tok/s。原型源码快照和原始算子测试结果保存在部署机的 `packs/native-mtp/v9-initial-snapshot` 和 `packs/native-mtp/v9-operator-baseline.log`。
+
+| 改动 | 实现 |
+| --- | --- |
+| 专家路由 | 每个专家使用一个 32 位路由字记录专家 ID 和各 token 的路由槽，Gate/Up 和 Down 共用这份设备端路由表。同一专家的权重块由路由到它的多行共同使用。 |
+| Gate/Up 精度 | 输入在验证图上统一重排为 TPC 的偶列、奇列顺序，去重算子保持完整输入宽度的累加和原 SiLU 实现。分割输入轴的实验更快，但散文样例产生分岔。 |
+| Down 归并 | 批量投影先输出各专家的 FP32 贡献，再用每行原始 Top-K 的槽位顺序和 FMA 归并。这样共享权重读取仍成立，归并的运算顺序与逐行基线一致。 |
+| 草稿 staging | token ID 和 RoPE 使用两份固页 staging。每次上传后记录 DMA 完成事件，CPU 等到该槽位的 DMA 完成才写入下一批。观测确认行时可以连续入队。 |
+| 草稿注意力 | 草稿层保留 2,048 token 的局部窗口。短提示和完整窗口的 BF16 mask 在启动时一次性上传到卡 1，预测时直接选行。目标模型的上下文和验证规则沿用原配置。 |
+| 回滚提交 | 跨进程 mailbox 增加接受长度通知。卡 1 算出接受长度后，卡 0 开始提交本地状态，卡 1 同时提交本地状态并准备下一组草稿。 |
+| 稀疏 QSA | 稠密验证图绑定预计算因果 mask。稀疏验证图使用 gather 算子生成 mask，跳过查找不存在的 `qsa_mask` 输入。 |
+| GDN 访存 | 32 行值向量分块先加载 BF16 向量，再从本地向量组广播需要的 lane。用非零输入比较验证窗口和接受长度 1–4 的提交，输出与状态哈希均一致。四行验证从 135.6 降到 112.2 µs，提交三行从 71.8 降到 55.1 µs。 |
+| 启动参数 | 配置 `--mtp` 后默认 `--mtp-k 3`，使用一个 seed 和最多三个草稿 token 的 V9 验证窗口。 |
+
+参考部署机上 Strata `c0c2933` 的 `hpu/tpc/gdn_step_rows4.c` 和 `hpu/tpc/fp8_gemv_colpair.c`。前者展示如何减少 TPC 的标量全局读取，促成了上面的路由字改动。后者按输入列对重排 FP8 权重，让每个 SIMD lane 对应一个输出行，省去横向求和。采用列对布局需要同时适配权重转换以及各解码和预填充路径的读取方式。
+
+单卡 Gate/Up 微基准中，原始四行专家去重为 855 µs。仅展平索引空间为 1,022 µs，输入分区实验为 563 µs，打包路由和预取后该分区实验为 314 µs。完整输入宽度的独立非零输入对拍中，四行去重输出的 25,600 个 BF16 元素全部与逐行参考一致。原始和定位阶段日志保存在 `packs/native-mtp/v9-continuation`。
+
+最终整窗版在独立 Down 对拍中也通过，10,240 个 BF16 元素全部一致。双卡用 38 token 同一提示生成 160 token，普通贪心 80.78 tok/s，K=3 首次运行 73.54 tok/s，热态 98.45 tok/s，输出逐字节一致，热态接受 116/129 个草稿。HTTP 用例覆盖普通请求、SSE、散文、2,757 token 稀疏 QSA 和前缀回放，输出、结束原因和 token 用量全部一致，总计接受 110/166 个候选。对应日志为 `dedup-ordered*.log`、`operators-exact-{gu,down}.log` 和 `http-k3-ordered.log`。

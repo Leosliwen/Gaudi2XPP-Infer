@@ -103,6 +103,17 @@ foreach(KERNEL
     fn_hc_group_rmsnorm_quant_fp8_gaudi2
     fn_gdn_norm_gate_quant_fp8_gaudi2
     fn_qsa_cache_write_pool_1_bf16_gaudi2
+
+
+
+        fn_gdn_conv1d_silu_t_bf16_gaudi2
+        fn_gdn_verify_t_f32_gaudi2
+        fn_gdn_commit_t_f32_gaudi2
+        fn_qsa_cache_write_pool_t_bf16_gaudi2
+        fn_moe_dedup_t_gaudi2
+        fn_moe_fp8_gu_silu_t_gaudi2
+        fn_moe_fp8_dn_acc_t_gaudi2
+        fn_moe_fp8_dn_join_t_gaudi2
     fn_fp8_gemv_bf16_gaudi2
     fn_fp8_dequant_bf16_gaudi2
         fn_moe_mme_gather_a_fp8_gaudi2
@@ -161,6 +172,16 @@ foreach(KERNEL
        KERNEL STREQUAL "add_rmsnorm_quant_bf16_gaudi2_dq")
         list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/add_rmsnorm_quant_bf16_gaudi2.c")
     endif()
+    if(KERNEL STREQUAL "fn_moe_fp8_gu_silu_gaudi2" OR KERNEL STREQUAL "fn_moe_fp8_gu_silu_t_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fn_moe_fp8_gu_math.h")
+    endif()
+    if(KERNEL STREQUAL "fn_gdn_verify_t_f32_gaudi2" OR KERNEL STREQUAL "fn_gdn_commit_t_f32_gaudi2" OR
+       KERNEL STREQUAL "fn_moe_fp8_dn_join_t_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fn_gdn_verify_values.h")
+    endif()
+    if(KERNEL STREQUAL "fn_moe_fp8_dn_join_t_gaudi2")
+        list(APPEND TPC_EXTRA_DEPENDENCIES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fn_v7_math.h")
+    endif()
     add_custom_command(
         OUTPUT "${TPC_OBJECT}"
         COMMAND "${TPC_COMPILER}" -Wall -Werror -O2 -march=gaudi2 ${TPC_EXTRA_FLAGS} ${WY_EXTRA}
@@ -194,6 +215,7 @@ add_library(
     host/spec_conv_bf16_gaudi2.cpp
     host/fn_flashnext_kernels_gaudi2.cpp
     host/fn_v3_kernels_gaudi2.cpp
+    host/fn_v9_mtp_kernels_gaudi2.cpp
     ${TPC_EMBEDDED_OBJECTS}
 )
 target_include_directories(

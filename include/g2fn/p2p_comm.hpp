@@ -24,9 +24,11 @@ enum class P2PCmd : uint32_t {
     SAVE_HOST_PREFIX = 9,
     RESTORE_HOST_PREFIX = 10,
     ERASE_HOST_PREFIX = 11,
+    VERIFY_MTP = 12,
 };
 
 static constexpr uint32_t kMaxVocabLogits = 262144;
+static constexpr uint32_t kMaxMtpDraft = 4;
 
 struct P2PRequest {
     P2PCmd cmd = P2PCmd::NONE;
@@ -38,6 +40,9 @@ struct P2PRequest {
     bool need_logits = false;
     int32_t save_cp_slot = -1;  // If >= 0 on STEP, save checkpoint at (pos + seq_len) into this slot
     bool defer_draft = false;
+    uint32_t draft_k = 0;
+    int32_t eos0 = -1;
+    int32_t eos1 = -1;
 };
 
 struct P2PResult {
@@ -45,6 +50,10 @@ struct P2PResult {
     int64_t started_ns = 0;
     int64_t finished_ns = 0;
     int32_t draft_token = -1;
+    uint32_t n_acc = 0;
+    uint32_t draft_count = 0;
+    int32_t accepted_tokens[kMaxMtpDraft] = {};
+    int32_t draft_tokens[kMaxMtpDraft] = {};
 
     double stage_ms() const { return double(finished_ns - started_ns) / 1e6; }
 };
@@ -54,7 +63,9 @@ struct P2PResult {
 struct alignas(64) P2PMailbox {
     std::atomic<uint64_t> req_seq{0};
     std::atomic<uint64_t> done_seq{0};
+    std::atomic<uint64_t> verify_seq{0};
     std::atomic<uint32_t> error_flag{0};
+    uint32_t verify_accepted = 0;
 
     P2PRequest request;
     P2PResult result;
@@ -87,6 +98,7 @@ public:
     double rank0_submit(const Stream& stream, uint64_t local_src_va, const P2PRequest& request,
                         std::span<const int32_t> mtp_tokens = {});
     P2PResult rank0_collect();
+    uint32_t rank0_wait_verify();
     void rank0_reset();
     void rank0_save_cp(uint32_t slot, uint32_t pos);
     void rank0_restore_cp(uint32_t slot);
@@ -94,6 +106,7 @@ public:
     void rank0_shutdown() noexcept;
 
     P2PRequest rank1_wait_cmd();
+    void rank1_signal_verify(uint32_t accepted);
     void rank1_signal_done(P2PResult result = {});
     void rank1_signal_error(const std::string& msg);
 
@@ -124,6 +137,7 @@ private:
     bool stopped_ = false;
 
     void post(const P2PRequest& request);
+    void rank0_wait(const std::atomic<uint64_t>& seq);
     void check_worker() const;
     void unmap_peer() noexcept;
 };

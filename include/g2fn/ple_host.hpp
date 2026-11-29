@@ -23,6 +23,7 @@ public:
     void reset();
     std::vector<int32_t> get_ctx() const { return prev_ctx_; }
     void set_ctx(std::span<const int32_t> ctx) { if (ctx.size() == prev_ctx_.size()) prev_ctx_.assign(ctx.begin(), ctx.end()); }
+    void advance_ctx(std::span<const int32_t> input_ids);
 
     // Lookup S token IDs, updating the internal 2-token rolling history, and write [S, 2560] BF16 into out_bf16.
     void lookup(std::span<const int32_t> input_ids, uint16_t* out_bf16);

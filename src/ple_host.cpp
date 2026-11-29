@@ -235,6 +235,20 @@ void HostPleTable::compute_ngram_ids(std::span<const int32_t> prev_ctx, std::spa
     }
 }
 
+void HostPleTable::advance_ctx(std::span<const int32_t> input_ids) {
+    const size_t S = input_ids.size();
+    if (S == 0) return;
+    const size_t ctx_len = ngram_size_ - 1;
+    if (S >= ctx_len) {
+        for (size_t i = 0; i < ctx_len; ++i) prev_ctx_[i] = input_ids[S - ctx_len + i];
+    } else {
+        std::vector<int32_t> next(ctx_len);
+        for (size_t i = 0; i < ctx_len - S; ++i) next[i] = prev_ctx_[i + S];
+        for (size_t i = 0; i < S; ++i) next[ctx_len - S + i] = input_ids[i];
+        prev_ctx_ = std::move(next);
+    }
+}
+
 void HostPleTable::lookup(std::span<const int32_t> input_ids, uint16_t* out_bf16) {
     const size_t S = input_ids.size();
     if (S == 0) return;

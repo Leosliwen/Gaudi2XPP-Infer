@@ -90,6 +90,7 @@ public:
     static constexpr int kNumDensePrefillBuckets = 3;  // KV = 256, 1024, 2176
     static constexpr int kNumBlkBuckets = 7;           // B = 1024, 2048, 4096, 8192, 16384, 32768, 65536
     static constexpr int kNumMegaModes = 3 + kNumBlkBuckets;  // 0..2 dense (128/512/2052), 3..9 sparse (4K..256K)
+    static constexpr uint32_t kMaxVerifyT = 4;  // One seed plus up to three draft rows.
 
     FlashNextStage(const Device& dev, const Stream& stream, const WeightPack& weights,
                    HostPleTable* ple_host, uint32_t max_ctx, bool dynamic = false);
@@ -117,6 +118,11 @@ public:
     int32_t forward_stage1(const DeviceBuffer& p2p_rx_buf, uint64_t rx_off, uint32_t seq_len, uint32_t pos,
                            bool compute_head, float* logits_out = nullptr,
                            uint32_t valid_len = 0, int32_t save_cp_slot = -1);
+    // V9: Dedicated T-token (T in [2..4]) speculative verification + zero-copy commit
+    void forward_stage0_verify(std::span<const int32_t> input_ids, uint32_t pos);
+    void forward_stage1_verify(const DeviceBuffer& p2p_rx_buf, uint64_t rx_off, uint32_t T, uint32_t pos,
+                               int32_t* argmax_out);
+    void commit_verify(uint32_t T, uint32_t n_acc, std::span<const int32_t> accepted_ids = {});
 
     const DeviceBuffer& output_hyper() const { return hyper_buf_[cur_hyper_]; }
     const FlashNextConfig& config() const { return cfg_; }
@@ -274,6 +280,36 @@ private:
     std::unique_ptr<Recipe> qsa_post_r_[kNumPrefillChunks];
     std::unique_ptr<Recipe> moe_mme_prefill_r_[kNumPrefillChunks];  // 100% HPU FP8 MME MoE + inject!
     std::unique_ptr<Recipe> stage1_head_r_;
+    // The verification recipe index is T - 2, since single-row decode has its own graphs.
+    static constexpr uint32_t kVerifySizes = kMaxVerifyT - 1;
+    std::vector<DeviceBuffer> gdn_ver_qkv_, gdn_ver_decay_, gdn_ver_beta_, gdn_ver_conv_pad_;
+    std::vector<int32_t> verify_saved_ple_ctx_;
+    std::unique_ptr<Recipe> embed_ver_r_[kVerifySizes];
+    std::unique_ptr<Recipe> ple_ver_r_[kVerifySizes];
+    std::unique_ptr<Recipe> gdn_ver_full_r_[kVerifySizes];
+    std::unique_ptr<Recipe> gdn_commit_t_r_[kVerifySizes];
+    std::unique_ptr<Recipe> qsa_ver_full_r_[kVerifySizes][kNumMegaModes];
+    std::unique_ptr<Recipe> stage1_head_ver_r_[kVerifySizes];
+    struct GdnVerCache {
+        bool ready = false;
+        size_t hyper_in = size_t(-1), hyper_out = size_t(-1);
+        size_t conv_in = size_t(-1), conv_pad = size_t(-1);
+        size_t ssm_in = size_t(-1), ssm_out = size_t(-1);
+        size_t qkv_stash = size_t(-1), decay_stash = size_t(-1), beta_stash = size_t(-1);
+        std::vector<std::vector<uint64_t>> addrs;
+    };
+    GdnVerCache gdn_ver_cache_[kVerifySizes];
+    QsaDecFullCache qsa_ver_full_cache_[kVerifySizes][kNumMegaModes];
+    Recipe& get_embed_verify_r(uint32_t T);
+    Recipe& get_ple_verify_r(uint32_t T);
+    Recipe& get_gdn_verify_full_r(uint32_t T);
+    Recipe& get_gdn_commit_t_r(uint32_t T);
+    Recipe& get_qsa_verify_full_r(uint32_t T, int mode_idx);
+    Recipe& get_stage1_head_verify_r(uint32_t T);
+    void ensure_gdn_ver_cache(uint32_t T);
+    void ensure_qsa_ver_full_cache(uint32_t T, int mode_idx);
+    void run_gdn_verify_full(uint32_t layer, uint32_t T, const DeviceBuffer* rx_in = nullptr, uint64_t rx_off = 0);
+    void run_qsa_verify_full(uint32_t layer, uint32_t T, uint32_t pos, const DeviceBuffer* rx_in = nullptr, uint64_t rx_off = 0);
 
     void run_gdn_decode(uint32_t layer, const DeviceBuffer* rx_in = nullptr, uint64_t rx_off = 0);
     void run_gdn_prefill(uint32_t layer, uint32_t S, uint32_t valid_len,
@@ -338,6 +374,7 @@ public:
         bool verify_p2p = false;
         bool overlap_prefill = true;
         std::string mtp_pack;
+        uint32_t mtp_k = FlashNextStage::kMaxVerifyT - 1;
         uint32_t slots = 1;
         uint64_t host_cache_bytes = 0;
         uint32_t host_cache_min_tokens = 1024;
@@ -369,10 +406,17 @@ public:
 
     void checkpoint_current();
     struct GreedyStep {
+        std::array<int32_t, kMaxMtpDraft> accepted_tokens{};
+        uint32_t accepted_count = 0;
         int32_t accepted = -1;
         int32_t next = -1;
     };
-    GreedyStep decode_greedy(int32_t token_id, uint32_t pos, bool allow_draft);
+    GreedyStep decode_greedy(int32_t token_id, uint32_t pos, uint32_t max_drafts,
+                             int32_t eos0 = -1, int32_t eos1 = -1);
+    GreedyStep decode_greedy(int32_t token_id, uint32_t pos, bool allow_draft) {
+        return decode_greedy(token_id, pos, allow_draft ? mtp_k_ : 0u, -1, -1);
+    }
+    uint32_t mtp_k() const { return mtp_k_; }
     uint64_t draft_attempted() const { return draft_attempted_; }
     uint64_t draft_accepted() const { return draft_accepted_; }
     double draft_overlap_ms() const { return double(draft_overlap_ns_) / 1e6; }
@@ -394,7 +438,9 @@ private:
 
     bool overlap_prefill_ = true;
     bool mtp_enabled_ = false;
-    int32_t draft_token_ = -1;
+    uint32_t mtp_k_ = FlashNextStage::kMaxVerifyT - 1;
+    std::array<int32_t, kMaxMtpDraft> draft_tokens_{};
+    uint32_t draft_count_ = 0;
     int32_t draft_seed_ = -1;
     uint64_t draft_attempted_ = 0;
     uint64_t draft_accepted_ = 0;
@@ -420,7 +466,8 @@ private:
         uint32_t next_checkpoint = 0;
         uint32_t capacity = 0;
         uint32_t prompt_pos = 0;
-        int32_t draft_token = -1;
+        std::array<int32_t, kMaxMtpDraft> draft_tokens{};
+        uint32_t draft_count = 0;
         int32_t draft_seed = -1;
     };
     struct HostPrefix {

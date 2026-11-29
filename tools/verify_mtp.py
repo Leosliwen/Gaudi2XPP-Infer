@@ -72,7 +72,7 @@ def run_mode(args, path, mtp):
                "--stage0", args.stage0, "--stage1", args.stage1, "--ple-meta", args.ple_meta,
                "--host", "127.0.0.1", "--port", str(port), "--max-ctx", str(args.max_ctx), "--verify-p2p"]
     if mtp:
-        command += ["--mtp", args.mtp]
+        command += ["--mtp", args.mtp, "--mtp-k", str(args.mtp_k)]
     with path.open("wb") as log, subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                                    start_new_session=True) as proc:
         try:
@@ -117,6 +117,7 @@ def main():
     for name in ("model-dir", "stage0", "stage1", "ple-meta", "mtp"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--max-ctx", type=int, default=4096)
+    parser.add_argument("--mtp-k", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)

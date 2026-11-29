@@ -17,6 +17,10 @@ public:
     void observe_rows(const DeviceBuffer& residual, uint64_t offset, std::span<const int32_t> tokens);
     int32_t predict(const DeviceBuffer& residual, uint64_t offset, int32_t token,
                     float* logits_out = nullptr);
+    // Chain k_steps (1..4) draft predictions on-device with zero intermediate host syncs.
+    // Leaves MTP KV row count unchanged (rewound to initial size).
+    uint32_t predict_chain(const DeviceBuffer& residual, uint64_t offset, int32_t first_token,
+                           uint32_t k_steps, int32_t* drafts_out);
     const DeviceBuffer& output_residual() const;
     uint32_t size() const;
     uint32_t capacity() const;
